@@ -1,0 +1,6 @@
+{
+  "name": "Kinetix",
+  "description": "Browser-based AI virtual mouse controller and two-hand finger counter powered by real-time MediaPipe hand landmark detection.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

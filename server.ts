@@ -354,6 +354,11 @@ async function main(): Promise<void> {
     res.json({ ok: true });
   });
 
+  // Return JSON 404 for any unmatched /api routes instead of falling through to SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Static / Vite middleware
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

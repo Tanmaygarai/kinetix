@@ -28,12 +28,10 @@ const EMPTY_STATS: MobileStreamStats = {
 };
 
 function buildWsUrlFromWindow(serverWsUrl: string): string {
-  // Prefer same-origin WebSocket URL when running in browser so reverse proxies work cleanly
+  // Always connect to the same origin that created the session so the WebSocket
+  // reaches the exact server instance holding the in-memory session map.
   if (typeof window !== 'undefined') {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    if (serverWsUrl && !serverWsUrl.includes('localhost')) {
-      return serverWsUrl;
-    }
     return `${proto}//${window.location.host}/ws/signaling`;
   }
   return serverWsUrl;
@@ -484,19 +482,32 @@ export function useMobileStream() {
       const res = await fetch('/api/mobile/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
       });
 
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || 'Could not create signaling session.');
+      const contentType = res.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+
+      if (!res.ok || !isJson) {
+        if (isJson) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(body.error || `Could not create signaling session (HTTP ${res.status}).`);
+        }
+        if (res.status === 404 || res.status === 405 || contentType.includes('text/html')) {
+          throw new Error(
+            'Signaling server not available on this URL (static hosting cannot run WebSocket signaling). Open the live Kinetix app server URL or run "npm start" with the Node backend.'
+          );
+        }
+        throw new Error(`Could not create signaling session (HTTP ${res.status}).`);
       }
 
       const data = (await res.json()) as CreateSessionResponse;
+      if (!data.sessionId || !data.hostToken || !data.mobileToken) {
+        throw new Error('Signaling server returned an invalid session response.');
+      }
       const wsUrl = buildWsUrlFromWindow(data.wsUrl);
       const httpUrl =
-        typeof window !== 'undefined' && data.httpUrl.includes('localhost')
-          ? window.location.origin
-          : data.httpUrl;
+        typeof window !== 'undefined' ? window.location.origin : data.httpUrl;
 
       const hasTurn = (data.iceServers || []).some((s) => {
         const urls = Array.isArray(s.urls) ? s.urls : [s.urls];

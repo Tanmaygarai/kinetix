@@ -1,7 +1,7 @@
 {
   "rewrites": [
     {
-      "source": "/((?!mediapipe/|assets/).*)",
+      "source": "/((?!api/|ws/|mediapipe/|assets/).*)",
       "destination": "/index.html"
     }
   ],

@@ -71,12 +71,12 @@ export function DashboardView({
     : 'Tracking Lost';
 
   const statusTone = !isCameraActive
-    ? 'text-slate-400'
+    ? 'text-slate-500'
     : telemetry.trackingStatus === 'gesture-recognized'
-    ? 'text-emerald-300'
+    ? 'text-emerald-600'
     : telemetry.trackingStatus === 'hand-detected'
-    ? 'text-cyan-300'
-    : 'text-amber-300';
+    ? 'text-sky-600'
+    : 'text-amber-600';
 
   if (mode === 'playground') {
     return (
@@ -120,26 +120,26 @@ export function DashboardView({
 
             <div className="glass-panel rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div>
-                <p className="text-[11px] text-slate-400">Current Gesture</p>
-                <p className="mt-1 font-mono text-sm font-semibold text-white truncate">
+                <p className="text-[11px] text-slate-500">Current Gesture</p>
+                <p className="mt-1 font-mono text-sm font-semibold text-slate-900 truncate">
                   {isCameraActive ? GESTURE_LABELS[telemetry.currentGesture] : 'Idle'}
                 </p>
               </div>
               <div>
-                <p className="text-[11px] text-slate-400">Cursor Position</p>
-                <p className="mt-1 font-mono text-sm font-semibold text-cyan-300 tabular-nums">
+                <p className="text-[11px] text-slate-500">Cursor Position</p>
+                <p className="mt-1 font-mono text-sm font-semibold text-sky-700 tabular-nums">
                   {telemetry.cursor.x}, {telemetry.cursor.y}
                 </p>
               </div>
               <div>
-                <p className="text-[11px] text-slate-400">Tracking State</p>
+                <p className="text-[11px] text-slate-500">Tracking State</p>
                 <p className={`mt-1 font-mono text-xs font-semibold truncate ${statusTone}`}>
                   {statusText}
                 </p>
               </div>
               <div>
-                <p className="text-[11px] text-slate-400">Frame Rate</p>
-                <p className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+                <p className="text-[11px] text-slate-500">Frame Rate</p>
+                <p className="mt-1 font-mono text-sm font-semibold text-slate-900 tabular-nums">
                   {isCameraActive ? `${telemetry.fps} FPS` : '—'}
                 </p>
               </div>
@@ -161,16 +161,16 @@ export function DashboardView({
   return (
     <div className="mx-auto max-w-7xl px-5 py-8 sm:px-6 lg:px-8 space-y-8">
       {/* Main Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-5">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white">
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
             Virtual Mouse Dashboard
           </h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <p className="mt-1 text-sm text-slate-600">
             Live hand landmark tracking, dual-hand finger counting, and real-time cursor telemetry.
           </p>
         </div>
-        <p className="font-mono text-xs text-slate-400">
+        <p className="font-mono text-xs text-slate-500">
           {telemetry.handsDetected} of 2 hands detected · {isCameraActive ? `${telemetry.fps} FPS` : 'Standby'}
         </p>
       </div>
@@ -213,44 +213,44 @@ export function DashboardView({
 
           {/* Compact Telemetry Metrics Grid */}
           <section className="glass-panel rounded-2xl p-5">
-            <h2 className="font-display text-base font-semibold text-white border-b border-slate-800/80 pb-3">
+            <h2 className="font-display text-base font-semibold text-slate-900 border-b border-slate-200 pb-3">
               Tracking Telemetry
             </h2>
 
             <dl className="mt-4 grid grid-cols-2 gap-x-5 gap-y-4">
               <div>
-                <dt className="text-[11px] text-slate-400">Current Gesture</dt>
-                <dd className="mt-1 font-mono text-base font-semibold text-white truncate">
+                <dt className="text-[11px] text-slate-500">Current Gesture</dt>
+                <dd className="mt-1 font-mono text-base font-semibold text-slate-900 truncate">
                   {isCameraActive ? GESTURE_LABELS[telemetry.currentGesture] : 'Idle'}
                 </dd>
               </div>
 
               <div>
-                <dt className="text-[11px] text-slate-400">Tracking Status</dt>
+                <dt className="text-[11px] text-slate-500">Tracking Status</dt>
                 <dd className={`mt-1 font-mono text-sm font-semibold truncate ${statusTone}`}>
                   {statusText}
                 </dd>
               </div>
 
               <div>
-                <dt className="text-[11px] text-slate-400">Virtual Cursor (px)</dt>
-                <dd className="mt-1 font-mono text-base font-semibold text-cyan-300 tabular-nums">
+                <dt className="text-[11px] text-slate-500">Virtual Cursor (px)</dt>
+                <dd className="mt-1 font-mono text-base font-semibold text-sky-700 tabular-nums">
                   {telemetry.cursor.x}, {telemetry.cursor.y}
                 </dd>
               </div>
 
               <div>
-                <dt className="text-[11px] text-slate-400">Performance</dt>
-                <dd className="mt-1 font-mono text-base font-semibold text-white tabular-nums">
+                <dt className="text-[11px] text-slate-500">Performance</dt>
+                <dd className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
                   {isCameraActive ? `${telemetry.fps} FPS` : '—'}
                 </dd>
               </div>
 
               <div>
-                <dt className="text-[11px] text-slate-400">Left Hand Status</dt>
+                <dt className="text-[11px] text-slate-500">Left Hand Status</dt>
                 <dd
                   className={`mt-1 text-xs font-medium ${
-                    telemetry.leftHand.detected ? 'text-blue-300' : 'text-slate-500'
+                    telemetry.leftHand.detected ? 'text-blue-600' : 'text-slate-500'
                   }`}
                 >
                   {telemetry.leftHand.detected
@@ -260,10 +260,10 @@ export function DashboardView({
               </div>
 
               <div>
-                <dt className="text-[11px] text-slate-400">Right Hand Status</dt>
+                <dt className="text-[11px] text-slate-500">Right Hand Status</dt>
                 <dd
                   className={`mt-1 text-xs font-medium ${
-                    telemetry.rightHand.detected ? 'text-cyan-300' : 'text-slate-500'
+                    telemetry.rightHand.detected ? 'text-cyan-700' : 'text-slate-500'
                   }`}
                 >
                   {telemetry.rightHand.detected
@@ -277,7 +277,7 @@ export function DashboardView({
       </div>
 
       {/* Integrated Interactive Demo Area right inside the Dashboard */}
-      <div className="pt-4 border-t border-slate-800/80">
+      <div className="pt-4 border-t border-slate-200">
         <InteractiveWorkspace
           ref={workspaceRef}
           logs={logs}

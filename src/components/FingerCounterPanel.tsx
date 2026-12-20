@@ -28,17 +28,14 @@ function HandColumn({
   isControl: boolean;
   cameraActive: boolean;
 }) {
-  const colorText = accent === 'cyan' ? 'text-cyan-300' : 'text-blue-300';
-  const activeBar =
-    accent === 'cyan'
-      ? 'bg-cyan-400 shadow-[0_0_12px_rgba(34,211,238,0.45)]'
-      : 'bg-blue-400 shadow-[0_0_12px_rgba(96,165,250,0.45)]';
+  const colorText = accent === 'cyan' ? 'text-cyan-700' : 'text-blue-600';
+  const activeBar = accent === 'cyan' ? 'bg-cyan-500' : 'bg-blue-600';
 
   return (
     <div className="flex flex-col justify-between gap-3">
       <div className="flex items-baseline justify-between gap-2">
         <div>
-          <p className="text-xs font-medium text-slate-300">
+          <p className="text-xs font-semibold text-slate-800">
             {hand.label} Hand
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500">
@@ -53,7 +50,7 @@ function HandColumn({
         </div>
         <span
           className={`font-mono text-3xl font-semibold tabular-nums leading-none ${
-            hand.detected ? colorText : 'text-slate-600'
+            hand.detected ? colorText : 'text-slate-300'
           }`}
         >
           {hand.detected ? hand.fingerCount : '0'}
@@ -66,16 +63,16 @@ function HandColumn({
           const extended = hand.detected && hand.fingers[f.key];
           return (
             <div key={f.key} className="flex flex-col items-center gap-1.5">
-              <div className="h-10 w-full rounded bg-slate-900/90 border border-slate-800/80 p-1 flex items-end overflow-hidden">
+              <div className="h-10 w-full rounded bg-slate-100 border border-slate-200 p-1 flex items-end overflow-hidden">
                 <div
                   className={`w-full rounded-sm transition-all duration-150 ${
-                    extended ? `${activeBar} h-full` : 'bg-slate-700/70 h-2'
+                    extended ? `${activeBar} h-full` : 'bg-slate-300 h-2'
                   }`}
                 />
               </div>
               <span
                 className={`font-mono text-[10px] ${
-                  extended ? 'text-slate-200 font-semibold' : 'text-slate-500'
+                  extended ? 'text-slate-900 font-semibold' : 'text-slate-500'
                 }`}
                 title={`${f.label}: ${extended ? 'Extended' : 'Folded'}`}
               >
@@ -99,27 +96,27 @@ export function FingerCounterPanel({
 }: FingerCounterPanelProps) {
   return (
     <section className="glass-panel rounded-2xl p-5">
-      <div className="flex items-baseline justify-between gap-4 border-b border-slate-800/80 pb-3.5">
+      <div className="flex items-baseline justify-between gap-4 border-b border-slate-200 pb-3.5">
         <div>
-          <h2 className="font-display text-base font-semibold text-white">
+          <h2 className="font-display text-base font-semibold text-slate-900">
             Two-Hand Finger Counter
           </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <p className="mt-0.5 text-xs text-slate-500">
             Independent real-time count from 21 hand landmarks per hand
           </p>
         </div>
 
         <div className="text-right shrink-0">
-          <p className="text-[11px] font-medium text-slate-400">Combined Total</p>
-          <p className="font-mono text-4xl font-semibold tabular-nums leading-tight text-white">
+          <p className="text-[11px] font-medium text-slate-500">Combined Total</p>
+          <p className="font-mono text-4xl font-semibold tabular-nums leading-tight text-slate-900">
             {enabled ? totalFingers : '—'}
-            {enabled && <span className="ml-1 text-sm font-normal text-slate-500">/ 10</span>}
+            {enabled && <span className="ml-1 text-sm font-normal text-slate-400">/ 10</span>}
           </p>
         </div>
       </div>
 
       {!enabled ? (
-        <p className="mt-4 text-sm text-slate-400">
+        <p className="mt-4 text-sm text-slate-500">
           Finger counter display is currently disabled. Enable it in Settings to view live counts for both hands.
         </p>
       ) : (

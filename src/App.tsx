@@ -230,28 +230,28 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-800/80 bg-[#050912]/70">
+      <footer className="border-t border-slate-200 bg-slate-50/70">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 text-xs text-slate-500 sm:px-6 lg:px-8">
           <span>Kinetix · Browser-local hand tracking powered by MediaPipe Tasks Vision</span>
           <div className="flex items-center gap-5">
             <button
               type="button"
               onClick={() => handleNavigate('gestures')}
-              className="hover:text-slate-300 transition-colors cursor-pointer"
+              className="hover:text-slate-900 transition-colors cursor-pointer"
             >
               Gesture Guide
             </button>
             <button
               type="button"
               onClick={() => handleNavigate('settings')}
-              className="hover:text-slate-300 transition-colors cursor-pointer"
+              className="hover:text-slate-900 transition-colors cursor-pointer"
             >
               Settings
             </button>
             <button
               type="button"
               onClick={() => handleNavigate('dashboard')}
-              className="hover:text-slate-300 transition-colors cursor-pointer"
+              className="hover:text-slate-900 transition-colors cursor-pointer"
             >
               Dashboard
             </button>

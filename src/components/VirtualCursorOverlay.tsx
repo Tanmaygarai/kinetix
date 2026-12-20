@@ -42,59 +42,59 @@ export const VirtualCursorOverlay = forwardRef<VirtualCursorHandle>(function Vir
         if (state.isDragging) {
           ring.style.width = '40px';
           ring.style.height = '40px';
-          ring.style.borderColor = '#FACC15';
-          ring.style.backgroundColor = 'rgba(250, 204, 21, 0.16)';
-          core.style.backgroundColor = '#FDE047';
+          ring.style.borderColor = '#D97706';
+          ring.style.backgroundColor = 'rgba(245, 158, 11, 0.16)';
+          core.style.backgroundColor = '#D97706';
           core.style.transform = 'scale(1.15)';
           label.textContent = 'Drag';
           label.style.opacity = '1';
-          label.style.color = '#FEF08A';
+          label.style.color = '#92400E';
         } else if (state.gesture === 'scroll-up' || state.gesture === 'scroll-down') {
           ring.style.width = '36px';
           ring.style.height = '36px';
-          ring.style.borderColor = '#60A5FA';
-          ring.style.backgroundColor = 'rgba(96, 165, 250, 0.16)';
-          core.style.backgroundColor = '#93C5FD';
+          ring.style.borderColor = '#2563EB';
+          ring.style.backgroundColor = 'rgba(37, 99, 235, 0.12)';
+          core.style.backgroundColor = '#2563EB';
           core.style.transform = 'scale(0.9)';
           label.textContent = state.gesture === 'scroll-up' ? 'Scroll Up' : 'Scroll Down';
           label.style.opacity = '1';
-          label.style.color = '#BFDBFE';
+          label.style.color = '#1E40AF';
         } else if (state.isRightPinching || state.gesture === 'right-click') {
           ring.style.width = '38px';
           ring.style.height = '38px';
-          ring.style.borderColor = '#818CF8';
-          ring.style.backgroundColor = 'rgba(129, 140, 248, 0.2)';
-          core.style.backgroundColor = '#A5B4FC';
+          ring.style.borderColor = '#4F46E5';
+          ring.style.backgroundColor = 'rgba(79, 70, 229, 0.14)';
+          core.style.backgroundColor = '#4F46E5';
           core.style.transform = 'scale(1.1)';
           label.textContent = 'Right Click';
           label.style.opacity = '1';
-          label.style.color = '#E0E7FF';
+          label.style.color = '#3730A3';
         } else if (state.isPinching || state.gesture === 'left-click') {
           ring.style.width = '24px';
           ring.style.height = '24px';
-          ring.style.borderColor = '#22D3EE';
-          ring.style.backgroundColor = 'rgba(34, 211, 238, 0.25)';
-          core.style.backgroundColor = '#FFFFFF';
+          ring.style.borderColor = '#0284C7';
+          ring.style.backgroundColor = 'rgba(2, 132, 199, 0.22)';
+          core.style.backgroundColor = '#0369A1';
           core.style.transform = 'scale(1.25)';
           label.textContent = 'Click';
           label.style.opacity = '1';
-          label.style.color = '#CFFAFE';
+          label.style.color = '#075985';
         } else if (state.gesture === 'double-click') {
           ring.style.width = '44px';
           ring.style.height = '44px';
-          ring.style.borderColor = '#34D399';
-          ring.style.backgroundColor = 'rgba(52, 211, 153, 0.2)';
-          core.style.backgroundColor = '#6EE7B7';
+          ring.style.borderColor = '#059669';
+          ring.style.backgroundColor = 'rgba(5, 150, 105, 0.16)';
+          core.style.backgroundColor = '#059669';
           core.style.transform = 'scale(1.2)';
           label.textContent = 'Double Click';
           label.style.opacity = '1';
-          label.style.color = '#A7F3D0';
+          label.style.color = '#065F46';
         } else {
           ring.style.width = '30px';
           ring.style.height = '30px';
-          ring.style.borderColor = 'rgba(34, 211, 238, 0.85)';
-          ring.style.backgroundColor = 'rgba(34, 211, 238, 0.08)';
-          core.style.backgroundColor = '#22D3EE';
+          ring.style.borderColor = '#0284C7';
+          ring.style.backgroundColor = 'rgba(14, 165, 233, 0.1)';
+          core.style.backgroundColor = '#0284C7';
           core.style.transform = 'scale(1)';
           label.style.opacity = '0';
         }
@@ -107,10 +107,10 @@ export const VirtualCursorOverlay = forwardRef<VirtualCursorHandle>(function Vir
 
       const color =
         type === 'right-click'
-          ? 'rgba(129, 140, 248, 0.85)'
+          ? 'rgba(79, 70, 229, 0.8)'
           : type === 'double-click'
-          ? 'rgba(52, 211, 153, 0.9)'
-          : 'rgba(34, 211, 238, 0.9)';
+          ? 'rgba(5, 150, 105, 0.85)'
+          : 'rgba(2, 132, 199, 0.85)';
 
       const count = type === 'double-click' ? 2 : 1;
       for (let i = 0; i < count; i++) {
@@ -150,17 +150,17 @@ export const VirtualCursorOverlay = forwardRef<VirtualCursorHandle>(function Vir
       >
         <div
           ref={ringRef}
-          className="flex items-center justify-center rounded-full border-2 border-cyan-400/85 bg-cyan-400/10 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-[width,height,border-color,background-color] duration-120"
+          className="flex items-center justify-center rounded-full border-2 border-sky-600 bg-sky-500/10 shadow-[0_2px_12px_rgba(2,132,199,0.28)] transition-[width,height,border-color,background-color] duration-120"
           style={{ width: '30px', height: '30px' }}
         >
           <div
             ref={coreRef}
-            className="h-2.5 w-2.5 rounded-full bg-cyan-300 shadow-[0_0_8px_rgba(255,255,255,0.8)] transition-transform duration-100"
+            className="h-2.5 w-2.5 rounded-full bg-sky-600 transition-transform duration-100"
           />
         </div>
         <span
           ref={labelRef}
-          className="absolute left-1/2 top-full mt-1.5 -translate-x-1/2 whitespace-nowrap rounded bg-[#070B14]/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide text-cyan-200 border border-slate-700/80 transition-opacity duration-150"
+          className="absolute left-1/2 top-full mt-1.5 -translate-x-1/2 whitespace-nowrap rounded bg-white/95 px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide text-slate-800 border border-slate-200 shadow-sm transition-opacity duration-150"
           style={{ opacity: 0 }}
         />
       </div>

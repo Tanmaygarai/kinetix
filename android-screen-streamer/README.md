@@ -9,6 +9,14 @@ Companion native Kotlin Android app for **Mobile Screen Mode** inside the Kineti
 - Android SDK 34 (`minSdk 26`, Android 8.0+)
 - A running Kinetix web server accessible over HTTPS/WSS (recommended for real devices) or HTTP/WS on the same LAN
 
+## Build APK Automatically with GitHub Actions (No Android Studio Needed)
+
+1. Push/sync this repository to GitHub (use the **GitHub** button in AI Studio).
+2. Open your repository on GitHub and click the **Actions** tab.
+3. Select **Build Android APK** on the left, then click **Run workflow** (it also runs automatically whenever files in `android-screen-streamer/` are pushed to `main`/`master`).
+4. When the job finishes with a green checkmark, open the run and download **`KinetixScreenStreamer-debug-apk`** from **Artifacts**.
+5. Unzip it to get `app-debug.apk` and install it on your Android phone (allow **Install unknown apps** if prompted).
+
 ## Build APK in Android Studio
 
 1. Open Android Studio and select **Open**, then choose the `android-screen-streamer/` folder inside this project workspace.

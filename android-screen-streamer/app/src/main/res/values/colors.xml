@@ -1,0 +1,10 @@
+<resources>
+    <color name="kinetix_bg">#FFFFFF</color>
+    <color name="kinetix_surface">#F8FAFC</color>
+    <color name="kinetix_border">#E2E8F0</color>
+    <color name="kinetix_primary">#0284C7</color>
+    <color name="kinetix_text">#0F172A</color>
+    <color name="kinetix_muted">#64748B</color>
+    <color name="kinetix_danger">#E11D48</color>
+    <color name="kinetix_success">#059669</color>
+</resources>

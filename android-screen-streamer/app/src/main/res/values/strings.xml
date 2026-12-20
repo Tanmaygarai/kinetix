@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Kinetix Screen Streamer</string>
+    <string name="notification_channel_name">Screen Streaming</string>
+    <string name="notification_title">Streaming screen to Kinetix</string>
+    <string name="notification_text">Active WebRTC screen-share session. Tap Stop to end.</string>
+    <string name="action_stop">Stop</string>
+</resources>

@@ -1,12 +1,15 @@
 import { Menu, X } from 'lucide-react';
 import { useState } from 'react';
-import type { AppRoute, CameraStatus } from '../types/vision';
+import type { AppRoute, CameraStatus, InputMode, MobileConnectionStatus } from '../types/vision';
 
 interface TopNavProps {
   activeRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
   cameraStatus: CameraStatus;
   onToggleCamera: () => void;
+  inputMode?: InputMode;
+  mobileStatus?: MobileConnectionStatus;
+  onToggleMobile?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: AppRoute; label: string }> = [
@@ -17,12 +20,23 @@ const NAV_ITEMS: Array<{ id: AppRoute; label: string }> = [
   { id: 'settings', label: 'Settings' },
 ];
 
-export function TopNav({ activeRoute, onNavigate, cameraStatus, onToggleCamera }: TopNavProps) {
+export function TopNav({
+  activeRoute,
+  onNavigate,
+  cameraStatus,
+  onToggleCamera,
+  inputMode = 'webcam',
+  mobileStatus = 'disconnected',
+  onToggleMobile,
+}: TopNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const isLiveRoute = activeRoute === 'dashboard' || activeRoute === 'playground';
+  const isMobileMode = isLiveRoute && inputMode === 'mobile-screen';
   const isCameraRunning =
     cameraStatus === 'active' || cameraStatus === 'requesting' || cameraStatus === 'loading-model';
+  const isMobileActive =
+    mobileStatus !== 'disconnected' && mobileStatus !== 'error';
 
   const handlePrimaryAction = () => {
     setMobileOpen(false);
@@ -30,14 +44,24 @@ export function TopNav({ activeRoute, onNavigate, cameraStatus, onToggleCamera }
       onNavigate('dashboard');
       return;
     }
+    if (isMobileMode && onToggleMobile) {
+      onToggleMobile();
+      return;
+    }
     onToggleCamera();
   };
 
   const primaryLabel = !isLiveRoute
     ? 'Open Controller'
+    : isMobileMode
+    ? isMobileActive
+      ? 'Disconnect'
+      : 'Connect Mobile'
     : isCameraRunning
     ? 'Stop Camera'
     : 'Start Camera';
+
+  const isStopTone = isLiveRoute && (isMobileMode ? isMobileActive : isCameraRunning);
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/92 backdrop-blur-md">
@@ -82,7 +106,7 @@ export function TopNav({ activeRoute, onNavigate, cameraStatus, onToggleCamera }
             type="button"
             onClick={handlePrimaryAction}
             className={`hidden sm:inline-flex items-center justify-center rounded-lg px-4 py-2 text-xs font-semibold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-              isLiveRoute && isCameraRunning
+              isStopTone
                 ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
                 : 'bg-sky-600 text-white shadow-sm hover:bg-sky-700'
             }`}
@@ -129,7 +153,7 @@ export function TopNav({ activeRoute, onNavigate, cameraStatus, onToggleCamera }
             type="button"
             onClick={handlePrimaryAction}
             className={`mt-3 flex w-full items-center justify-center rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer ${
-              isLiveRoute && isCameraRunning
+              isStopTone
                 ? 'border border-rose-200 bg-rose-50 text-rose-700'
                 : 'bg-sky-600 text-white'
             }`}

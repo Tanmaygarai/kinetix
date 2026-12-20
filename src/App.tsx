@@ -10,7 +10,8 @@ import {
   type VirtualCursorHandle,
 } from './components/VirtualCursorOverlay';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './config/defaults';
-import type { AppRoute, GestureEventLog, UserSettings } from './types/vision';
+import { useMobileStream } from './hooks/useMobileStream';
+import type { AppRoute, GestureEventLog, InputMode, UserSettings } from './types/vision';
 import type { GestureActionEvent } from './vision/gestureEngine';
 import { useHandTracker } from './vision/useHandTracker';
 
@@ -34,6 +35,7 @@ function getElementLabel(el: HTMLElement | null): string {
 
 export default function App() {
   const [activeRoute, setActiveRoute] = useState<AppRoute>('overview');
+  const [inputMode, setInputMode] = useState<InputMode>('webcam');
   const [settings, setSettings] = useState<UserSettings>(() => loadSettings());
   const [logs, setLogs] = useState<GestureEventLog[]>([]);
 
@@ -131,16 +133,32 @@ export default function App() {
     },
   });
 
+  const mobileStream = useMobileStream();
+
   const handleNavigate = useCallback(
     (route: AppRoute) => {
       setActiveRoute(route);
       window.scrollTo({ top: 0, behavior: 'auto' });
-      // Release camera hardware cleanly whenever user leaves Dashboard / Playground
+      // Release camera & mobile stream cleanly whenever user leaves Dashboard / Playground
       if (route !== 'dashboard' && route !== 'playground') {
         tracker.stopCamera();
+        void mobileStream.disconnect();
       }
     },
-    [tracker]
+    [mobileStream, tracker]
+  );
+
+  const handleChangeInputMode = useCallback(
+    (nextMode: InputMode) => {
+      if (nextMode === inputMode) return;
+      setInputMode(nextMode);
+      if (nextMode === 'mobile-screen') {
+        tracker.stopCamera();
+      } else {
+        void mobileStream.disconnect();
+      }
+    },
+    [inputMode, mobileStream, tracker]
   );
 
   const handleToggleCamera = useCallback(() => {
@@ -154,6 +172,14 @@ export default function App() {
       void tracker.startCamera();
     }
   }, [tracker]);
+
+  const handleToggleMobile = useCallback(() => {
+    if (mobileStream.status !== 'disconnected' && mobileStream.status !== 'error') {
+      void mobileStream.disconnect();
+    } else {
+      void mobileStream.startSession();
+    }
+  }, [mobileStream]);
 
   const handleUpdateSettings = useCallback((patch: Partial<UserSettings>) => {
     setSettings((prev) => {
@@ -183,6 +209,9 @@ export default function App() {
         onNavigate={handleNavigate}
         cameraStatus={tracker.cameraStatus}
         onToggleCamera={handleToggleCamera}
+        inputMode={inputMode}
+        mobileStatus={mobileStream.status}
+        onToggleMobile={handleToggleMobile}
       />
 
       <main className="flex-1">
@@ -191,6 +220,8 @@ export default function App() {
         {(activeRoute === 'dashboard' || activeRoute === 'playground') && (
           <DashboardView
             mode={activeRoute}
+            inputMode={inputMode}
+            onChangeInputMode={handleChangeInputMode}
             cameraStatus={tracker.cameraStatus}
             errorInfo={tracker.errorInfo}
             telemetry={tracker.telemetry}
@@ -202,6 +233,18 @@ export default function App() {
             canvasRef={tracker.canvasRef}
             workspaceRef={workspaceRef}
             logs={logs}
+            mobileStream={{
+              status: mobileStream.status,
+              errorMessage: mobileStream.errorMessage,
+              session: mobileStream.session,
+              mobileMeta: mobileStream.mobileMeta,
+              hasVideoTrack: mobileStream.hasVideoTrack,
+              stats: mobileStream.stats,
+              remainingSeconds: mobileStream.remainingSeconds,
+              attachVideoElement: mobileStream.attachVideoElement,
+              onConnectMobile: () => void mobileStream.startSession(),
+              onDisconnect: () => void mobileStream.disconnect(),
+            }}
             onStartCamera={() => void tracker.startCamera()}
             onStartWindowCapture={() => void tracker.startWindowCapture()}
             onStopCamera={tracker.stopCamera}

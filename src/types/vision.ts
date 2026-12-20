@@ -97,3 +97,48 @@ export interface Point2D {
   x: number;
   y: number;
 }
+
+export type InputMode = 'webcam' | 'mobile-screen';
+
+export type MobileConnectionStatus =
+  | 'disconnected'
+  | 'creating-session'
+  | 'waiting-for-mobile'
+  | 'signaling-connected'
+  | 'connecting-webrtc'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+
+export interface MobileIceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+export interface MobileSessionInfo {
+  sessionId: string;
+  mobileToken: string;
+  httpUrl: string;
+  wsUrl: string;
+  expiresAt: number;
+  qrDataUrl: string;
+  pairingJson: string;
+  hasTurn: boolean;
+}
+
+export interface MobilePeerMeta {
+  deviceName?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface MobileStreamStats {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  iceState: string;
+  connectionState: string;
+}
+

@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
+  Eraser,
   Hand,
   Loader2,
   Maximize2,
@@ -14,6 +16,7 @@ import {
   MonitorUp,
   Orbit,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -22,6 +25,7 @@ import {
   Sparkles,
   SwitchCamera,
   Trash2,
+  Undo2,
   Volume2,
   VolumeX,
   Wand2,
@@ -108,6 +112,7 @@ function saveStudioSettings(next: StudioSettings): void {
 }
 
 const MODE_TABS: Array<{ id: StudioMode; label: string; icon: typeof Sparkles }> = [
+  { id: 'draw', label: '3D Draw', icon: Pencil },
   { id: 'particles', label: 'Particle Art', icon: Sparkles },
   { id: 'objects', label: '3D Object Designer', icon: Box },
   { id: 'galaxy', label: 'Galaxy Explorer', icon: Orbit },
@@ -226,6 +231,7 @@ const EMPTY_TELEMETRY: StudioHandTelemetry = {
   fps: 0,
   activeParticles: 0,
   paused: false,
+  strokeCount: 0,
 };
 
 export function GestureStudioView({
@@ -253,6 +259,11 @@ export function GestureStudioView({
   const [lightingPreset, setLightingPreset] = useState<LightingPreset>('studio');
   const [galaxyPalette, setGalaxyPalette] = useState<GalaxyPalette>('cosmic');
   const [galaxySpeed, setGalaxySpeed] = useState<number>(1.0);
+  const [drawColor, setDrawColor] = useState<string>('#22d3ee');
+  const [drawBrushSize, setDrawBrushSize] = useState<number>(0.08);
+  const [drawGlow, setDrawGlow] = useState<boolean>(true);
+  const [drawMirror, setDrawMirror] = useState<boolean>(false);
+  const [drawTool, setDrawTool] = useState<'draw' | 'orbit'>('draw');
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(() => loadStudioSettings());
   const [telemetry, setTelemetry] = useState<StudioHandTelemetry>(EMPTY_TELEMETRY);
 
@@ -364,11 +375,14 @@ export function GestureStudioView({
         setDockOpen((prev) => !prev);
       } else if (key === 'r') {
         studioRef.current?.resetCamera();
+      } else if (key === 'z' && (e.ctrlKey || e.metaKey) && mode === 'draw') {
+        e.preventDefault();
+        studioRef.current?.undoDrawStroke();
       } else if (e.code === 'Space') {
         e.preventDefault();
         if (mode === 'particles' || mode === 'magic') {
           studioRef.current?.triggerBurst();
-        } else {
+        } else if (mode !== 'draw') {
           studioRef.current?.togglePause();
         }
       }
@@ -486,9 +500,41 @@ export function GestureStudioView({
                     </span>
                   </>
                 )}
+                {mode === 'draw' && (
+                  <>
+                    <span className="hidden md:inline text-slate-300">·</span>
+                    <span className="hidden md:inline font-mono text-[11px] text-slate-500 tabular-nums">
+                      {telemetry.strokeCount} stroke{telemetry.strokeCount === 1 ? '' : 's'}
+                    </span>
+                  </>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
+                {mode === 'draw' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => studioRef.current?.undoDrawStroke()}
+                      disabled={telemetry.strokeCount === 0}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 disabled:opacity-45 cursor-pointer"
+                      title="Undo last stroke (Ctrl+Z)"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">Undo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => studioRef.current?.saveDrawingSnapshot()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
+                      title="Save 3D drawing as PNG"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">Save</span>
+                    </button>
+                  </>
+                )}
+
                 {(mode === 'particles' || mode === 'magic') && (
                   <button
                     type="button"
@@ -568,6 +614,11 @@ export function GestureStudioView({
                 lightingPreset={lightingPreset}
                 galaxyPalette={galaxyPalette}
                 galaxySpeed={galaxySpeed}
+                drawColor={drawColor}
+                drawBrushSize={drawBrushSize}
+                drawGlow={drawGlow}
+                drawMirror={drawMirror}
+                drawTool={drawTool}
                 settings={studioSettings}
                 mirrorCamera={userSettings.mirrorCamera}
                 rawHandsRef={rawHandsRef}
@@ -583,6 +634,7 @@ export function GestureStudioView({
                     : 'bg-white/95 text-slate-700 border border-slate-200 shadow-xs'
                 }`}
               >
+                {mode === 'draw' && 'Pinch hand (or drag mouse) to draw in 3D · Two hands rotate · Switch to Orbit to spin'}
                 {mode === 'particles' && 'Move hand: push/interact · Pinch: attract · Fist: gather · Open palm: expand'}
                 {mode === 'objects' && 'Point: select · Pinch: grab & move · Move hand: rotate · Two hands: zoom'}
                 {mode === 'galaxy' && 'Move hand: rotate · Pinch: zoom · Two hands: tilt & zoom · Open palm: pause'}
@@ -593,6 +645,104 @@ export function GestureStudioView({
             {/* Collapsible Bottom Mode Control Dock (below canvas so 3D view stays clear) */}
             {dockOpen && (
               <div className="border-t border-slate-200 bg-slate-50/95 px-4 py-3">
+                {mode === 'draw' && (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Draw vs Orbit tool toggle */}
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setDrawTool('draw')}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                            drawTool === 'draw'
+                              ? 'bg-sky-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Pencil className="h-3 w-3" />
+                          Draw
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDrawTool('orbit')}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                            drawTool === 'orbit'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Orbit className="h-3 w-3" />
+                          Orbit
+                        </button>
+                      </div>
+
+                      {/* Color swatches */}
+                      <div className="flex items-center gap-1">
+                        {['#22d3ee', '#38bdf8', '#a855f7', '#f472b6', '#34d399', '#fbbf24', '#ffffff'].map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => setDrawColor(hex)}
+                            className={`h-5 w-5 rounded-full border-2 cursor-pointer transition-transform hover:scale-110 ${
+                              drawColor === hex ? 'border-slate-900 scale-110' : 'border-slate-300'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                            aria-label={`Brush color ${hex}`}
+                          />
+                        ))}
+                      </div>
+
+                      {/* Brush size slider */}
+                      <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                        Size
+                        <input
+                          type="range"
+                          min={0.03}
+                          max={0.18}
+                          step={0.01}
+                          value={drawBrushSize}
+                          onChange={(e) => setDrawBrushSize(Number(e.target.value))}
+                          className="w-20 accent-sky-600"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setDrawGlow((prev) => !prev)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                          drawGlow
+                            ? 'bg-violet-600 text-white'
+                            : 'border border-slate-200 bg-white text-slate-700'
+                        }`}
+                      >
+                        Neon Glow
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrawMirror((prev) => !prev)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                          drawMirror
+                            ? 'bg-cyan-600 text-white'
+                            : 'border border-slate-200 bg-white text-slate-700'
+                        }`}
+                      >
+                        Mirror X
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => studioRef.current?.clearDrawing()}
+                        disabled={telemetry.strokeCount === 0}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Eraser className="h-3.5 w-3.5" />
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {mode === 'particles' && (
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-1.5">

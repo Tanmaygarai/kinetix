@@ -41,6 +41,11 @@ interface StudioCanvasProps {
   lightingPreset: LightingPreset;
   galaxyPalette: GalaxyPalette;
   galaxySpeed: number;
+  drawColor: string;
+  drawBrushSize: number;
+  drawGlow: boolean;
+  drawMirror: boolean;
+  drawTool: 'draw' | 'orbit';
   settings: StudioSettings;
   mirrorCamera: boolean;
   rawHandsRef: React.MutableRefObject<RawHandData[]>;
@@ -213,6 +218,11 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
     lightingPreset,
     galaxyPalette,
     galaxySpeed,
+    drawColor,
+    drawBrushSize,
+    drawGlow,
+    drawMirror,
+    drawTool,
     settings,
     mirrorCamera,
     rawHandsRef,
@@ -240,6 +250,16 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
   galaxyPaletteRef.current = galaxyPalette;
   const galaxySpeedRef = useRef(galaxySpeed);
   galaxySpeedRef.current = galaxySpeed;
+  const drawColorRef = useRef(drawColor);
+  drawColorRef.current = drawColor;
+  const drawBrushSizeRef = useRef(drawBrushSize);
+  drawBrushSizeRef.current = drawBrushSize;
+  const drawGlowRef = useRef(drawGlow);
+  drawGlowRef.current = drawGlow;
+  const drawMirrorRef = useRef(drawMirror);
+  drawMirrorRef.current = drawMirror;
+  const drawToolRef = useRef(drawTool);
+  drawToolRef.current = drawTool;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const mirrorRef = useRef(mirrorCamera);
@@ -257,6 +277,9 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
   const burstSignalRef = useRef(0);
   const pausedRef = useRef(false);
   const resetObjSignalRef = useRef(0);
+  const undoDrawSignalRef = useRef(0);
+  const clearDrawSignalRef = useRef(0);
+  const snapshotSignalRef = useRef(0);
   const designerMeshesRef = useRef<Map<string, THREE.Mesh>>(new Map());
 
   useImperativeHandle(ref, () => ({
@@ -270,6 +293,8 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
         cam.position.set(0, 3.6, 8.6);
       } else if (modeRef.current === 'magic') {
         cam.position.set(0, 0.2, 7.6);
+      } else if (modeRef.current === 'draw') {
+        cam.position.set(0, 0.4, 7.8);
       } else {
         cam.position.set(0, 1.4, 8.8);
       }
@@ -286,6 +311,18 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
     togglePause: () => {
       pausedRef.current = !pausedRef.current;
       studioSound.playToggle(settingsRef.current.enableSound, !pausedRef.current);
+    },
+    undoDrawStroke: () => {
+      undoDrawSignalRef.current += 1;
+      studioSound.playToggle(settingsRef.current.enableSound, false);
+    },
+    clearDrawing: () => {
+      clearDrawSignalRef.current += 1;
+      studioSound.playToggle(settingsRef.current.enableSound, false);
+    },
+    saveDrawingSnapshot: () => {
+      snapshotSignalRef.current += 1;
+      studioSound.playSelect(settingsRef.current.enableSound);
     },
   }));
 
@@ -384,12 +421,13 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
     const shadowTex = createContactShadowTexture(256);
     const floorTex = createStudioFloorTexture(renderer.capabilities.getMaxAnisotropy(), 512);
 
-    // Shared group containers for the 4 studio modes
+    // Shared group containers for the 5 studio modes
     const particlesGroup = new THREE.Group();
     const objectsGroup = new THREE.Group();
     const galaxyGroup = new THREE.Group();
     const magicGroup = new THREE.Group();
-    scene.add(particlesGroup, objectsGroup, galaxyGroup, magicGroup);
+    const drawGroup = new THREE.Group();
+    scene.add(particlesGroup, objectsGroup, galaxyGroup, magicGroup, drawGroup);
 
     // ------------------------------------------------------------------
     // 1. PARTICLE ART MODE
@@ -828,6 +866,174 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
     }
 
     // ------------------------------------------------------------------
+    // 5. 3D AIR DRAWING MODE (persistent smooth TubeGeometry strokes)
+    // ------------------------------------------------------------------
+    const drawGrid = new THREE.GridHelper(18, 18, '#38bdf8', '#1e293b');
+    drawGrid.position.y = -2.4;
+    drawGroup.add(drawGrid);
+
+    const drawCanvasFrame = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-4.4, -2.1, 0),
+        new THREE.Vector3(4.4, -2.1, 0),
+        new THREE.Vector3(4.4, 2.3, 0),
+        new THREE.Vector3(-4.4, 2.3, 0),
+      ]),
+      new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.22 })
+    );
+    drawGroup.add(drawCanvasFrame);
+
+    const drawStrokesContainer = new THREE.Group();
+    drawGroup.add(drawStrokesContainer);
+
+    const drawNibMat = new THREE.MeshBasicMaterial({ color: drawColorRef.current });
+    const drawNib = new THREE.Mesh(new THREE.SphereGeometry(0.11, 16, 12), drawNibMat);
+    drawNib.visible = false;
+    drawGroup.add(drawNib);
+
+    const drawNibRingMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.65,
+    });
+    const drawNibRing = new THREE.Mesh(new THREE.RingGeometry(0.16, 0.21, 24), drawNibRingMat);
+    drawNibRing.visible = false;
+    drawGroup.add(drawNibRing);
+
+    interface ActiveStroke {
+      points: THREE.Vector3[];
+      group: THREE.Group;
+      color: string;
+      radius: number;
+      glow: boolean;
+      mirror: boolean;
+    }
+
+    const completedStrokes: THREE.Group[] = [];
+    let activeStroke: ActiveStroke | null = null;
+    const MAX_STROKE_POINTS = 220;
+
+    function createStrokeMaterial(colorHex: string, glow: boolean): THREE.Material {
+      const color = new THREE.Color(colorHex);
+      if (glow) {
+        return new THREE.MeshStandardMaterial({
+          color,
+          emissive: color,
+          emissiveIntensity: 0.9,
+          roughness: 0.22,
+          metalness: 0.15,
+        });
+      }
+      return new THREE.MeshPhysicalMaterial({
+        color,
+        roughness: 0.3,
+        metalness: 0.1,
+        clearcoat: 0.4,
+      });
+    }
+
+    function rebuildStrokeMeshes(stroke: ActiveStroke): void {
+      // Clear previous meshes for this active stroke and dispose buffers cleanly
+      while (stroke.group.children.length > 0) {
+        const child = stroke.group.children[0];
+        stroke.group.remove(child);
+        disposeObject3D(child);
+      }
+
+      if (stroke.points.length === 0) return;
+
+      const mat = createStrokeMaterial(stroke.color, stroke.glow);
+      if (stroke.points.length === 1) {
+        const dotGeo = new THREE.SphereGeometry(stroke.radius, 10, 8);
+        const dot = new THREE.Mesh(dotGeo, mat);
+        dot.position.copy(stroke.points[0]);
+        stroke.group.add(dot);
+        if (stroke.mirror) {
+          const dotM = new THREE.Mesh(dotGeo.clone(), mat.clone());
+          dotM.position.set(-stroke.points[0].x, stroke.points[0].y, stroke.points[0].z);
+          stroke.group.add(dotM);
+        }
+        return;
+      }
+
+      const curve = new THREE.CatmullRomCurve3(stroke.points);
+      const tubularSegs = Math.min(180, Math.max(8, stroke.points.length * 2));
+      const radialSegs = settingsRef.current.graphicsQuality === 'high' ? 8 : 6;
+      const tubeGeo = new THREE.TubeGeometry(curve, tubularSegs, stroke.radius, radialSegs, false);
+      const mainMesh = new THREE.Mesh(tubeGeo, mat);
+      stroke.group.add(mainMesh);
+
+      // Rounded start/end caps
+      const capGeo = new THREE.SphereGeometry(stroke.radius, 8, 6);
+      const startCap = new THREE.Mesh(capGeo, mat.clone());
+      startCap.position.copy(stroke.points[0]);
+      const endCap = new THREE.Mesh(capGeo.clone(), mat.clone());
+      endCap.position.copy(stroke.points[stroke.points.length - 1]);
+      stroke.group.add(startCap, endCap);
+
+      if (stroke.mirror) {
+        const mirrorPoints = stroke.points.map((p) => new THREE.Vector3(-p.x, p.y, p.z));
+        const mirrorCurve = new THREE.CatmullRomCurve3(mirrorPoints);
+        const mirrorGeo = new THREE.TubeGeometry(
+          mirrorCurve,
+          tubularSegs,
+          stroke.radius,
+          radialSegs,
+          false
+        );
+        const mirrorMesh = new THREE.Mesh(mirrorGeo, mat.clone());
+        const mStart = new THREE.Mesh(capGeo.clone(), mat.clone());
+        mStart.position.copy(mirrorPoints[0]);
+        const mEnd = new THREE.Mesh(capGeo.clone(), mat.clone());
+        mEnd.position.copy(mirrorPoints[mirrorPoints.length - 1]);
+        stroke.group.add(mirrorMesh, mStart, mEnd);
+      }
+    }
+
+    function beginDrawStroke(x: number, y: number, z: number): void {
+      const group = new THREE.Group();
+      drawStrokesContainer.add(group);
+      activeStroke = {
+        points: [new THREE.Vector3(x, y, z)],
+        group,
+        color: drawColorRef.current,
+        radius: drawBrushSizeRef.current,
+        glow: drawGlowRef.current,
+        mirror: drawMirrorRef.current,
+      };
+      rebuildStrokeMeshes(activeStroke);
+    }
+
+    function appendDrawPoint(x: number, y: number, z: number): void {
+      if (!activeStroke) {
+        beginDrawStroke(x, y, z);
+        return;
+      }
+      const last = activeStroke.points[activeStroke.points.length - 1];
+      const dist = Math.hypot(x - last.x, y - last.y, z - last.z);
+      if (dist < 0.055) return;
+      if (activeStroke.points.length >= MAX_STROKE_POINTS) {
+        endDrawStroke();
+        beginDrawStroke(x, y, z);
+        return;
+      }
+      activeStroke.points.push(new THREE.Vector3(x, y, z));
+      rebuildStrokeMeshes(activeStroke);
+    }
+
+    function endDrawStroke(): void {
+      if (!activeStroke) return;
+      if (activeStroke.points.length > 0) {
+        completedStrokes.push(activeStroke.group);
+      } else {
+        drawStrokesContainer.remove(activeStroke.group);
+        disposeObject3D(activeStroke.group);
+      }
+      activeStroke = null;
+    }
+
+    // ------------------------------------------------------------------
     // Mouse & keyboard fallback inside canvas
     // ------------------------------------------------------------------
     let mouseNdcX = 0;
@@ -861,11 +1067,18 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
             );
           }
         }
+      } else if (modeRef.current === 'draw' && mouseDown && drawToolRef.current === 'draw') {
+        _v2.set(mouseNdcX, mouseNdcY);
+        _raycaster.setFromCamera(_v2, camera);
+        if (_raycaster.ray.intersectPlane(_plane, _v3A)) {
+          drawStrokesContainer.worldToLocal(_v3A);
+          appendDrawPoint(_v3A.x, _v3A.y, _v3A.z);
+        }
       }
     };
 
     const handlePointerDown = (e: PointerEvent) => {
-      mouseDown = true;
+      mouseDown = e.button === 0;
       const rect = renderer.domElement.getBoundingClientRect();
       _v2.set(
         ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -896,16 +1109,28 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
       } else if (modeRef.current === 'particles') {
         burstSignalRef.current += 1;
         studioSound.playBurst(settingsRef.current.enableSound);
+      } else if (modeRef.current === 'draw' && e.button === 0 && drawToolRef.current === 'draw') {
+        _raycaster.setFromCamera(_v2, camera);
+        if (_raycaster.ray.intersectPlane(_plane, _v3A)) {
+          drawStrokesContainer.worldToLocal(_v3A);
+          beginDrawStroke(_v3A.x, _v3A.y, _v3A.z);
+        }
       }
     };
 
     const handlePointerUp = () => {
       mouseDown = false;
+      if (modeRef.current === 'draw') {
+        endDrawStroke();
+      }
     };
 
     const handlePointerLeave = () => {
       mouseActive = false;
       mouseDown = false;
+      if (modeRef.current === 'draw') {
+        endDrawStroke();
+      }
     };
 
     renderer.domElement.addEventListener('pointermove', handlePointerMove);
@@ -937,13 +1162,19 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
       objectsGroup.visible = activeMode === 'objects';
       galaxyGroup.visible = activeMode === 'galaxy';
       magicGroup.visible = activeMode === 'magic';
+      drawGroup.visible = activeMode === 'draw';
 
-      if (activeMode === 'galaxy' || activeMode === 'magic' || activeMode === 'particles') {
-        scene.background = new THREE.Color(activeMode === 'particles' ? '#091124' : activeMode === 'galaxy' ? '#050814' : '#080e1f');
-        scene.fog = new THREE.FogExp2(
-          activeMode === 'galaxy' ? '#050814' : '#091124',
-          activeMode === 'galaxy' ? 0.018 : 0.028
-        );
+      if (activeMode === 'galaxy' || activeMode === 'magic' || activeMode === 'particles' || activeMode === 'draw') {
+        const bgHex =
+          activeMode === 'galaxy'
+            ? '#050814'
+            : activeMode === 'draw'
+            ? '#081021'
+            : activeMode === 'magic'
+            ? '#080e1f'
+            : '#091124';
+        scene.background = new THREE.Color(bgHex);
+        scene.fog = new THREE.FogExp2(bgHex, activeMode === 'galaxy' ? 0.018 : activeMode === 'draw' ? 0.022 : 0.028);
       } else {
         scene.background = new THREE.Color('#eef5fd');
         scene.fog = new THREE.Fog('#eef5fd', 15, 34);
@@ -955,6 +1186,8 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
         camera.position.set(0, 3.6, 8.6);
       } else if (activeMode === 'magic') {
         camera.position.set(0, 0.2, 7.6);
+      } else if (activeMode === 'draw') {
+        camera.position.set(0, 0.4, 7.8);
       } else {
         camera.position.set(0, 1.4, 8.8);
       }
@@ -1009,6 +1242,9 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
     let adaptiveFactor = 1.0;
     let lastBurstHandled = 0;
     let lastResetObjHandled = 0;
+    let lastUndoDrawHandled = 0;
+    let lastClearDrawHandled = 0;
+    let lastSnapshotHandled = 0;
     let elapsed = 0;
     let particleBurstEnergy = 0;
     let lastLighting: LightingPreset = lightingRef.current;
@@ -1076,11 +1312,17 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
       }
 
       if (activeMode !== lastMode) {
+        if (lastMode === 'draw') {
+          endDrawStroke();
+        }
         lastMode = activeMode;
         applyModeEnvironment(activeMode);
         gestureProcessor.reset();
         grabbingObjId = null;
       }
+
+      // Allow left-drag to draw in Draw tool mode without orbiting away
+      controls.enableRotate = !(activeMode === 'draw' && drawToolRef.current === 'draw');
 
       if (lightingRef.current !== lastLighting) {
         lastLighting = lightingRef.current;
@@ -1523,8 +1765,117 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
         }
       }
 
+      // ----------------------------------------------------------------
+      // UPDATE: 3D AIR DRAWING
+      // ----------------------------------------------------------------
+      if (undoDrawSignalRef.current !== lastUndoDrawHandled) {
+        lastUndoDrawHandled = undoDrawSignalRef.current;
+        if (activeStroke) {
+          drawStrokesContainer.remove(activeStroke.group);
+          disposeObject3D(activeStroke.group);
+          activeStroke = null;
+        } else {
+          const popped = completedStrokes.pop();
+          if (popped) {
+            drawStrokesContainer.remove(popped);
+            disposeObject3D(popped);
+          }
+        }
+      }
+
+      if (clearDrawSignalRef.current !== lastClearDrawHandled) {
+        lastClearDrawHandled = clearDrawSignalRef.current;
+        if (activeStroke) {
+          drawStrokesContainer.remove(activeStroke.group);
+          disposeObject3D(activeStroke.group);
+          activeStroke = null;
+        }
+        while (completedStrokes.length > 0) {
+          const g = completedStrokes.pop();
+          if (g) {
+            drawStrokesContainer.remove(g);
+            disposeObject3D(g);
+          }
+        }
+      }
+
+      if (activeMode === 'draw') {
+        drawNibMat.color.set(drawColorRef.current);
+        drawNib.scale.setScalar(Math.max(0.6, drawBrushSizeRef.current / 0.08));
+        drawNibRing.scale.setScalar(Math.max(0.6, drawBrushSizeRef.current / 0.08));
+
+        if (handFrame.handsDetected > 0) {
+          _v2.set(handFrame.pointerNdcX, handFrame.pointerNdcY);
+          _raycaster.setFromCamera(_v2, camera);
+          let hasPoint = false;
+          if (_raycaster.ray.intersectPlane(_plane, _v3A)) {
+            hasPoint = true;
+            drawNib.visible = true;
+            drawNibRing.visible = true;
+            drawNib.position.copy(_v3A);
+            drawNibRing.position.copy(_v3A);
+            drawNibRing.lookAt(camera.position);
+          }
+
+          if (handFrame.handsDetected === 2) {
+            // Two hands end stroke and gently rotate the 3D artwork / zoom camera
+            endDrawStroke();
+            drawStrokesContainer.rotation.y += handFrame.deltaX * cfg.rotationSensitivity * 2.4;
+            if (Math.abs(handFrame.twoHandDelta) > 0.002) {
+              _v3B.copy(camera.position).sub(controls.target);
+              const nextLen = THREE.MathUtils.clamp(
+                _v3B.length() * (1 - handFrame.twoHandDelta * cfg.zoomSensitivity * 2.2),
+                3.2,
+                18
+              );
+              _v3B.setLength(nextLen);
+              camera.position.copy(controls.target).add(_v3B);
+            }
+          } else if (hasPoint && handFrame.gesture === 'pinch') {
+            drawNibRingMat.color.set(drawColorRef.current);
+            drawNibRingMat.opacity = 0.95;
+            drawStrokesContainer.worldToLocal(_v3A);
+            appendDrawPoint(_v3A.x, _v3A.y, _v3A.z);
+          } else {
+            drawNibRingMat.color.set('#ffffff');
+            drawNibRingMat.opacity = 0.55;
+            if (!mouseDown) {
+              endDrawStroke();
+            }
+          }
+        } else if (mouseActive && drawToolRef.current === 'draw') {
+          _v2.set(mouseNdcX, mouseNdcY);
+          _raycaster.setFromCamera(_v2, camera);
+          if (_raycaster.ray.intersectPlane(_plane, _v3A)) {
+            drawNib.visible = true;
+            drawNibRing.visible = true;
+            drawNib.position.copy(_v3A);
+            drawNibRing.position.copy(_v3A);
+            drawNibRing.lookAt(camera.position);
+            drawNibRingMat.color.set(mouseDown ? drawColorRef.current : '#ffffff');
+            drawNibRingMat.opacity = mouseDown ? 0.95 : 0.55;
+          }
+        } else {
+          drawNib.visible = false;
+          drawNibRing.visible = false;
+        }
+      }
+
       controls.update();
       renderer.render(scene, camera);
+
+      if (snapshotSignalRef.current !== lastSnapshotHandled) {
+        lastSnapshotHandled = snapshotSignalRef.current;
+        try {
+          const dataUrl = renderer.domElement.toDataURL('image/png');
+          const link = document.createElement('a');
+          link.download = `kinetix-3d-drawing-${Date.now()}.png`;
+          link.href = dataUrl;
+          link.click();
+        } catch {
+          // Ignore snapshot errors in restricted frames
+        }
+      }
 
       // Push throttled telemetry (~6Hz) so React UI stays ultra-responsive
       if (nowMs - lastTelemetryPushMs >= 160) {
@@ -1538,6 +1889,7 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
           fps: measuredFps,
           activeParticles: activeParticleCount,
           paused: pausedRef.current,
+          strokeCount: completedStrokes.length + (activeStroke ? 1 : 0),
         });
       }
 
@@ -1571,6 +1923,9 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
       disposeObject3D(objectsGroup);
       disposeObject3D(galaxyGroup);
       disposeObject3D(magicGroup);
+      disposeObject3D(drawGroup);
+      completedStrokes.length = 0;
+      activeStroke = null;
       meshMap.clear();
       specSignatureMap.clear();
       particleTex.dispose();

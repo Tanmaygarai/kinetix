@@ -1,7 +1,7 @@
 import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 import type { FingerStates, HandLabel } from './vision';
 
-export type StudioMode = 'particles' | 'objects' | 'galaxy' | 'magic';
+export type StudioMode = 'particles' | 'objects' | 'galaxy' | 'magic' | 'draw';
 
 export type ParticleFormation =
   | 'sphere'
@@ -83,6 +83,7 @@ export interface StudioHandTelemetry {
   fps: number;
   activeParticles: number;
   paused: boolean;
+  strokeCount: number;
 }
 
 export interface StudioSettings {
@@ -102,4 +103,7 @@ export interface StudioActionHandle {
   resetSelectedObject: () => void;
   triggerBurst: () => void;
   togglePause: () => void;
+  undoDrawStroke: () => void;
+  clearDrawing: () => void;
+  saveDrawingSnapshot: () => void;
 }

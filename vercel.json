@@ -5,6 +5,11 @@
       "destination": "/index.html"
     }
   ],
+  "functions": {
+    "api/vision/identify.ts": {
+      "maxDuration": 30
+    }
+  },
   "headers": [
     {
       "source": "/mediapipe/wasm/(.*)\\.wasm",

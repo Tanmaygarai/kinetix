@@ -204,14 +204,22 @@ export function ObjectScannerView({
 
         const contentType = response.headers.get('content-type') || '';
         if (!contentType.includes('application/json')) {
+          setAutoScan(false);
+          const isVercel =
+            typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
           setScanError(
-            'Object Scanner backend is not available on this URL (static hosting cannot run /api/vision/identify). Open the live Kinetix server URL.'
+            isVercel
+              ? 'Vercel does not have the latest /api/vision/identify serverless function yet. Push this update to GitHub to redeploy on Vercel and add GEMINI_API_KEY in Vercel Settings > Environment Variables.'
+              : 'Object Scanner backend is not available on this URL. Open the live Kinetix app server URL.'
           );
           return;
         }
 
         const payload = (await response.json()) as ScanObjectResult & { error?: string };
         if (!response.ok) {
+          if (response.status === 503 || response.status === 403 || response.status === 429) {
+            setAutoScan(false);
+          }
           setScanError(payload.error || 'Could not identify object. Please try again.');
           return;
         }

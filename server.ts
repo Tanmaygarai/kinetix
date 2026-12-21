@@ -58,16 +58,27 @@ const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 const visionRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 
 let geminiClient: GoogleGenAI | null = null;
+let cachedGeminiKey = '';
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const raw = process.env.GEMINI_API_KEY?.trim() || '';
+  const apiKey = raw.replace(/^['"]|['"]$/g, '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  if (!geminiClient) {
+  if (!geminiClient || cachedGeminiKey !== apiKey) {
+    cachedGeminiKey = apiKey;
     geminiClient = new GoogleGenAI({
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
   }
   return geminiClient;
+}
+
+function redactErrorDetail(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted-key]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
 }
 
 function checkVisionRateLimit(ip: string): boolean {
@@ -558,23 +569,29 @@ async function main(): Promise<void> {
           scannedAt: new Date().toISOString(),
         });
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Vision identification failed.';
-        const lower = message.toLowerCase();
+        const rawMsg = err instanceof Error ? err.message : 'Vision identification failed.';
+        const safeMsg = redactErrorDetail(rawMsg);
+        const lower = rawMsg.toLowerCase();
         if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
           res.status(429).json({
             error: 'AI quota reached temporarily. Please wait a bit or check your key in Settings > Secrets.',
           });
           return;
         }
-        if (lower.includes('403') || lower.includes('api_key') || lower.includes('permission')) {
+        if (
+          lower.includes('403') ||
+          lower.includes('api_key') ||
+          lower.includes('api key') ||
+          lower.includes('permission')
+        ) {
           res.status(403).json({
-            error: 'Vision API key was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.',
+            error: `Vision API key was rejected (${safeMsg}). Please verify GEMINI_API_KEY in Settings > Secrets.`,
           });
           return;
         }
         console.error('[vision/identify] error:', err);
         res.status(502).json({
-          error: 'Could not identify the object right now. Please try scanning again.',
+          error: `Could not identify the object right now (${safeMsg}). Please try scanning again.`,
         });
       }
     }

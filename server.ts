@@ -617,7 +617,7 @@ async function main(): Promise<void> {
         setHeaders(res, filePath) {
           if (filePath.endsWith('.wasm')) {
             res.setHeader('Content-Type', 'application/wasm');
-          } else if (filePath.endsWith('.task')) {
+          } else if (filePath.endsWith('.task') || filePath.endsWith('.tflite')) {
             res.setHeader('Content-Type', 'application/octet-stream');
           }
         },

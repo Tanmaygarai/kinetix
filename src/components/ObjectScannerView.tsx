@@ -3,6 +3,7 @@ import {
   Camera,
   CameraOff,
   Check,
+  Cloud,
   Copy,
   History,
   ImagePlus,
@@ -15,12 +16,19 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  WifiOff,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CameraErrorInfo, CameraStatus, UserSettings } from '../types/vision';
+import {
+  classifyColorName,
+  localObjectDetector,
+  type LocalDetectionBox,
+} from '../vision/localObjectDetector';
 import type { VideoDeviceOption } from '../vision/useHandTracker';
 
 type ScanLanguage = 'banglish' | 'bn' | 'en';
+type ScannerEngineMode = 'offline' | 'cloud';
 
 interface ColorSwatch {
   name: string;
@@ -38,6 +46,7 @@ export interface ScanObjectResult {
   confidence: 'high' | 'medium' | 'low';
   description: string;
   scannedAt: string;
+  source?: ScannerEngineMode;
 }
 
 interface ObjectScannerViewProps {
@@ -83,6 +92,48 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+function mapBoxToViewport(
+  box: LocalDetectionBox,
+  mediaW: number,
+  mediaH: number,
+  viewW: number,
+  viewH: number,
+  fit: 'cover' | 'contain',
+  mirrored: boolean
+): { left: number; top: number; width: number; height: number } | null {
+  if (mediaW <= 0 || mediaH <= 0 || viewW <= 0 || viewH <= 0) return null;
+  const scale =
+    fit === 'cover'
+      ? Math.max(viewW / mediaW, viewH / mediaH)
+      : Math.min(viewW / mediaW, viewH / mediaH);
+  const renderedW = mediaW * scale;
+  const renderedH = mediaH * scale;
+  const offsetX = (viewW - renderedW) / 2;
+  const offsetY = (viewH - renderedH) / 2;
+
+  const normX = mirrored ? 1 - box.x - box.width : box.x;
+  const rawLeft = offsetX + normX * renderedW;
+  const rawTop = offsetY + box.y * renderedH;
+  const rawW = box.width * renderedW;
+  const rawH = box.height * renderedH;
+
+  const left = Math.max(0, rawLeft);
+  const top = Math.max(0, rawTop);
+  const right = Math.min(viewW, rawLeft + rawW);
+  const bottom = Math.min(viewH, rawTop + rawH);
+  if (right - left < 8 || bottom - top < 8) return null;
+  return { left, top, width: right - left, height: bottom - top };
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to load image'));
+    img.src = src;
+  });
+}
+
 function speakResult(result: ScanObjectResult, language: ScanLanguage): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   try {
@@ -118,22 +169,37 @@ export function ObjectScannerView({
   onSelectCamera,
   onRefreshCameras,
 }: ObjectScannerViewProps) {
+  const [engineMode, setEngineMode] = useState<ScannerEngineMode>('offline');
   const [language, setLanguage] = useState<ScanLanguage>('banglish');
   const [autoScan, setAutoScan] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [loadingOfflineModel, setLoadingOfflineModel] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanObjectResult | null>(null);
+  const [detectedBoxes, setDetectedBoxes] = useState<LocalDetectionBox[]>([]);
+  const [boxMediaDims, setBoxMediaDims] = useState<{ w: number; h: number; fit: 'cover' | 'contain'; mirrored: boolean }>({
+    w: 0,
+    h: 0,
+    fit: 'cover',
+    mirrored: false,
+  });
+  const [viewportDims, setViewportDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [history, setHistory] = useState<ScanObjectResult[]>(() => loadHistory());
-  const [liveCenterHex, setLiveCenterHex] = useState<string>('#64748b');
+  const [liveCenterColor, setLiveCenterColor] = useState<{ name: string; hex: string }>({
+    name: 'Slate Gray',
+    hex: '#64748b',
+  });
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedHex, setCopiedHex] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightRef = useRef(false);
+  const offlineReadyRef = useRef(false);
 
   const handleVideoRef = useCallback(
     (node: HTMLVideoElement | null) => {
@@ -150,7 +216,22 @@ export function ObjectScannerView({
     cameraStatus === 'permission-denied' ||
     cameraStatus === 'no-camera';
 
-  // Instant local center-pixel color sampler (zero latency, zero API cost)
+  // Track viewport size for accurate bounding box overlay alignment
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      setViewportDims({ w: rect.width, h: rect.height });
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Instant local center-pixel color sampler with human color name (zero latency, zero API cost)
   useEffect(() => {
     if (!isRunning) return;
     const sampleCanvas = document.createElement('canvas');
@@ -178,11 +259,71 @@ export function ObjectScannerView({
         g += data[i + 1];
         b += data[i + 2];
       }
-      setLiveCenterHex(rgbToHex(r / count, g / count, b / count));
+      const avgR = r / count;
+      const avgG = g / count;
+      const avgB = b / count;
+      setLiveCenterColor({
+        name: classifyColorName(avgR, avgG, avgB),
+        hex: rgbToHex(avgR, avgG, avgB),
+      });
     }, 260);
 
     return () => window.clearInterval(timer);
   }, [isRunning]);
+
+  const recordResult = useCallback(
+    (payload: ScanObjectResult) => {
+      setResult(payload);
+      setHistory((prev) => {
+        const next = [payload, ...prev].slice(0, 8);
+        saveHistory(next);
+        return next;
+      });
+      if (voiceEnabled) {
+        speakResult(payload, language);
+      }
+    },
+    [language, voiceEnabled]
+  );
+
+  const runOfflineDetection = useCallback(
+    async (
+      source: HTMLVideoElement | HTMLImageElement,
+      fit: 'cover' | 'contain',
+      mirrored: boolean
+    ) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      setScanning(true);
+      setScanError(null);
+      if (!offlineReadyRef.current) {
+        setLoadingOfflineModel(true);
+      }
+
+      try {
+        const detected = await localObjectDetector.detect(source, language);
+        offlineReadyRef.current = true;
+        const w = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
+        const h = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+        setDetectedBoxes(detected.boxes);
+        setBoxMediaDims({ w, h, fit, mirrored });
+
+        const { boxes: _boxes, ...rest } = detected;
+        void _boxes;
+        recordResult(rest);
+      } catch {
+        setAutoScan(false);
+        setScanError(
+          'Offline detector could not load on this browser. Check your internet once to cache the model or try uploading a photo.'
+        );
+      } finally {
+        setLoadingOfflineModel(false);
+        inFlightRef.current = false;
+        setScanning(false);
+      }
+    },
+    [language, recordResult]
+  );
 
   const identifyImagePayload = useCallback(
     async (base64DataUrl: string, mimeType: string) => {
@@ -190,6 +331,7 @@ export function ObjectScannerView({
       inFlightRef.current = true;
       setScanning(true);
       setScanError(null);
+      setDetectedBoxes([]);
 
       try {
         const response = await fetch('/api/vision/identify', {
@@ -209,8 +351,8 @@ export function ObjectScannerView({
             typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
           setScanError(
             isVercel
-              ? 'Vercel does not have the latest /api/vision/identify serverless function yet. Push this update to GitHub to redeploy on Vercel and add GEMINI_API_KEY in Vercel Settings > Environment Variables.'
-              : 'Object Scanner backend is not available on this URL. Open the live Kinetix app server URL.'
+              ? 'Vercel does not have the latest /api/vision/identify serverless function yet. Switch to Offline (Free) mode or push this update to GitHub with GEMINI_API_KEY configured.'
+              : 'Object Scanner cloud backend is not available on this URL. Switch to Offline (Free) mode or open the live server URL.'
           );
           return;
         }
@@ -224,30 +366,27 @@ export function ObjectScannerView({
           return;
         }
 
-        setResult(payload);
-        setHistory((prev) => {
-          const next = [payload, ...prev].slice(0, 8);
-          saveHistory(next);
-          return next;
-        });
-
-        if (voiceEnabled) {
-          speakResult(payload, language);
-        }
+        recordResult({ ...payload, source: 'cloud' });
       } catch {
-        setScanError('Network error while contacting the vision scanner. Please retry.');
+        setScanError('Network error while contacting Cloud AI. You can switch to Offline (Free) mode anytime.');
       } finally {
         inFlightRef.current = false;
         setScanning(false);
       }
     },
-    [language, voiceEnabled]
+    [language, recordResult]
   );
 
   const captureAndIdentify = useCallback(async () => {
     const video = videoElRef.current;
     if (!video || video.readyState < 2 || video.videoWidth === 0) {
       setScanError('Start the camera first, or upload a photo to identify.');
+      return;
+    }
+
+    setPreviewImageUrl(null);
+    if (engineMode === 'offline') {
+      await runOfflineDetection(video, 'cover', Boolean(userSettings.mirrorCamera));
       return;
     }
 
@@ -261,20 +400,20 @@ export function ObjectScannerView({
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
-    setPreviewImageUrl(null);
     await identifyImagePayload(dataUrl, 'image/jpeg');
-  }, [identifyImagePayload]);
+  }, [engineMode, identifyImagePayload, runOfflineDetection, userSettings.mirrorCamera]);
 
-  // Auto-scan interval when toggled on
+  // Auto-scan interval when toggled on (faster in free offline mode)
   useEffect(() => {
     if (!autoScan || !isRunning) return;
+    const delayMs = engineMode === 'offline' ? 1800 : 4500;
     const interval = window.setInterval(() => {
       if (!inFlightRef.current) {
         void captureAndIdentify();
       }
-    }, 4500);
+    }, delayMs);
     return () => window.clearInterval(interval);
-  }, [autoScan, captureAndIdentify, isRunning]);
+  }, [autoScan, captureAndIdentify, engineMode, isRunning]);
 
   // Space shortcut to scan quickly
   useEffect(() => {
@@ -299,6 +438,16 @@ export function ObjectScannerView({
     };
   }, []);
 
+  const handleSwitchMode = (nextMode: ScannerEngineMode) => {
+    if (nextMode === engineMode) return;
+    setEngineMode(nextMode);
+    setAutoScan(false);
+    setScanError(null);
+    if (nextMode === 'cloud') {
+      setDetectedBoxes([]);
+    }
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -313,10 +462,20 @@ export function ObjectScannerView({
     }
 
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const url = typeof reader.result === 'string' ? reader.result : '';
       if (!url) return;
       setPreviewImageUrl(url);
+      setDetectedBoxes([]);
+      if (engineMode === 'offline') {
+        try {
+          const img = await loadImageElement(url);
+          await runOfflineDetection(img, 'contain', false);
+        } catch {
+          setScanError('Could not read the uploaded image. Please pick another photo.');
+        }
+        return;
+      }
       void identifyImagePayload(url, file.type);
     };
     reader.readAsDataURL(file);
@@ -361,11 +520,45 @@ export function ObjectScannerView({
               Object &amp; Color Scanner
             </h1>
             <p className="mt-0.5 text-sm text-slate-600">
-              Point your camera at any object (or upload a photo) to detect its name, Bengali label, material, and exact color.
+              Detect object name, Bengali label, material, and exact color — free in-browser offline mode or Cloud AI (Gemini).
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Engine mode switch: Offline (Free) vs Cloud AI (Gemini) */}
+            <div
+              className="inline-flex rounded-xl border border-slate-200 bg-white p-1"
+              role="group"
+              aria-label="Scanner engine mode"
+            >
+              <button
+                type="button"
+                onClick={() => handleSwitchMode('offline')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                  engineMode === 'offline'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title="100% free local browser detection (no API key required)"
+              >
+                <WifiOff className="h-3.5 w-3.5" />
+                Offline (Free)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchMode('cloud')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                  engineMode === 'cloud'
+                    ? 'bg-violet-600 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title="High-detail cloud recognition using Gemini API"
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                Cloud AI (Gemini)
+              </button>
+            </div>
+
             {/* Language toggle */}
             <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1">
               {(
@@ -462,6 +655,7 @@ export function ObjectScannerView({
                     type="button"
                     onClick={() => {
                       setAutoScan(false);
+                      setDetectedBoxes([]);
                       onStopCamera();
                     }}
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
@@ -483,7 +677,10 @@ export function ObjectScannerView({
             </div>
 
             {/* Viewport */}
-            <div className="relative aspect-[4/3] w-full overflow-hidden bg-slate-950">
+            <div
+              ref={viewportRef}
+              className="relative aspect-[4/3] w-full overflow-hidden bg-slate-950"
+            >
               <video
                 ref={handleVideoRef}
                 playsInline
@@ -502,6 +699,61 @@ export function ObjectScannerView({
                 />
               )}
 
+              {/* Live Offline Detection Bounding Boxes */}
+              {engineMode === 'offline' &&
+                detectedBoxes.length > 0 &&
+                (isRunning || previewImageUrl) && (
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    {detectedBoxes.map((box, idx) => {
+                      const mapped = mapBoxToViewport(
+                        box,
+                        boxMediaDims.w,
+                        boxMediaDims.h,
+                        viewportDims.w,
+                        viewportDims.h,
+                        boxMediaDims.fit,
+                        boxMediaDims.mirrored
+                      );
+                      if (!mapped) return null;
+                      const isPrimary = idx === 0;
+                      const pct = Math.round(box.score * 100);
+                      return (
+                        <div
+                          key={`${box.label}-${idx}`}
+                          style={{
+                            left: mapped.left,
+                            top: mapped.top,
+                            width: mapped.width,
+                            height: mapped.height,
+                          }}
+                          className={`absolute rounded-xl border-2 transition-all duration-150 ${
+                            isPrimary
+                              ? 'border-emerald-400 bg-emerald-400/10'
+                              : 'border-cyan-400/80 bg-cyan-400/5'
+                          }`}
+                        >
+                          <div
+                            className={`absolute ${mapped.top < 28 ? 'top-1 left-1' : '-top-6 left-0'} flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-semibold text-white shadow-sm ${
+                              isPrimary ? 'bg-emerald-600' : 'bg-cyan-700/90'
+                            }`}
+                          >
+                            <span
+                              className="h-2.5 w-2.5 rounded-full border border-white/80 shrink-0"
+                              style={{ backgroundColor: box.primaryColor.hex }}
+                            />
+                            <span>
+                              {box.label} · {pct}%
+                            </span>
+                            {box.bengali !== box.label && (
+                              <span className="opacity-90">({box.bengali})</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
               {/* Center target reticle + live pixel color swatch when camera is active */}
               {isRunning && !previewImageUrl && (
                 <>
@@ -519,13 +771,15 @@ export function ObjectScannerView({
                     </div>
                   </div>
 
-                  <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-xl bg-slate-950/80 px-3 py-1.5 text-xs text-white border border-white/15">
+                  <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-xl bg-slate-950/85 px-3 py-1.5 text-xs text-white border border-white/15">
                     <span
                       className="h-4 w-4 rounded-full border border-white/70 shrink-0"
-                      style={{ backgroundColor: liveCenterHex }}
+                      style={{ backgroundColor: liveCenterColor.hex }}
                     />
-                    <span className="text-[11px] text-slate-300">Center pixel</span>
-                    <span className="font-mono text-[11px] font-semibold uppercase">{liveCenterHex}</span>
+                    <span className="text-[11px] font-semibold text-white">{liveCenterColor.name}</span>
+                    <span className="font-mono text-[11px] text-slate-300 uppercase">
+                      {liveCenterColor.hex}
+                    </span>
                   </div>
                 </>
               )}
@@ -625,14 +879,24 @@ export function ObjectScannerView({
                   type="button"
                   onClick={() => void captureAndIdentify()}
                   disabled={scanning || !isRunning}
-                  className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-sky-600 to-violet-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white shadow-xs hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                  className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-semibold text-white shadow-xs hover:opacity-95 disabled:opacity-50 cursor-pointer ${
+                    engineMode === 'offline'
+                      ? 'bg-gradient-to-r from-emerald-600 to-teal-600'
+                      : 'bg-gradient-to-r from-sky-600 to-violet-600'
+                  }`}
                 >
                   {scanning ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <Sparkles className="h-4 w-4" />
                   )}
-                  {scanning ? 'Identifying...' : 'Identify Object (Space)'}
+                  {scanning
+                    ? loadingOfflineModel
+                      ? 'Loading model...'
+                      : 'Scanning...'
+                    : engineMode === 'offline'
+                    ? 'Scan Object (Space)'
+                    : 'Identify Object (Space)'}
                 </button>
 
                 <button
@@ -645,7 +909,7 @@ export function ObjectScannerView({
                       : 'border-slate-200 bg-white text-slate-700 hover:border-sky-400'
                   }`}
                 >
-                  Auto-Scan: {autoScan ? 'On (4.5s)' : 'Off'}
+                  Auto-Scan: {autoScan ? `On (${engineMode === 'offline' ? '1.8s' : '4.5s'})` : 'Off'}
                 </button>
               </div>
 
@@ -669,7 +933,10 @@ export function ObjectScannerView({
                 {previewImageUrl && (
                   <button
                     type="button"
-                    onClick={() => setPreviewImageUrl(null)}
+                    onClick={() => {
+                      setPreviewImageUrl(null);
+                      setDetectedBoxes([]);
+                    }}
                     className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
                   >
                     Back to Live
@@ -683,9 +950,22 @@ export function ObjectScannerView({
           <aside className="flex flex-col gap-4">
             <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  Detection Result
-                </h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Detection Result
+                  </h2>
+                  {result && (
+                    <span
+                      className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                        result.source === 'offline'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-violet-50 text-violet-700 border border-violet-200'
+                      }`}
+                    >
+                      {result.source === 'offline' ? 'Offline' : 'Cloud AI'}
+                    </span>
+                  )}
+                </div>
                 {result && (
                   <button
                     type="button"
@@ -707,9 +987,17 @@ export function ObjectScannerView({
               {!result && !scanning && !scanError && (
                 <div className="py-10 text-center">
                   <ScanEye className="mx-auto h-8 w-8 text-slate-300" />
-                  <p className="mt-2 text-sm font-medium text-slate-700">No object scanned yet</p>
+                  <p className="mt-2 text-sm font-medium text-slate-700">
+                    {engineMode === 'offline'
+                      ? 'Offline detector ready (free, no API key)'
+                      : 'Cloud AI detector ready'}
+                  </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Hold an object in front of your camera and press <span className="font-semibold">Identify Object</span> or <span className="font-semibold">Space</span>.
+                    Hold an object in front of your camera and press{' '}
+                    <span className="font-semibold">
+                      {engineMode === 'offline' ? 'Scan Object' : 'Identify Object'}
+                    </span>{' '}
+                    or <span className="font-semibold">Space</span>.
                   </p>
                 </div>
               )}
@@ -718,7 +1006,9 @@ export function ObjectScannerView({
                 <div className="py-10 text-center">
                   <Loader2 className="mx-auto h-7 w-7 animate-spin text-sky-600" />
                   <p className="mt-2 text-xs font-medium text-slate-600">
-                    Analyzing object &amp; colors...
+                    {loadingOfflineModel
+                      ? 'Loading local detector (first scan only)...'
+                      : 'Analyzing object & colors...'}
                   </p>
                 </div>
               )}
@@ -879,12 +1169,21 @@ export function ObjectScannerView({
                           </p>
                         </div>
                       </div>
-                      <span className="font-mono text-[10px] text-slate-400 shrink-0">
-                        {new Date(item.scannedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </span>
+                      <div className="flex flex-col items-end gap-0.5 shrink-0">
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {new Date(item.scannedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                        <span
+                          className={`text-[9px] font-semibold ${
+                            item.source === 'offline' ? 'text-emerald-600' : 'text-violet-600'
+                          }`}
+                        >
+                          {item.source === 'offline' ? 'Offline' : 'Cloud'}
+                        </span>
+                      </div>
                     </button>
                   ))}
                 </div>

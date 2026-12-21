@@ -16,6 +16,7 @@ const NAV_ITEMS: Array<{ id: AppRoute; label: string }> = [
   { id: 'overview', label: 'Overview' },
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'playground', label: 'Playground' },
+  { id: 'studio', label: '3D Gesture Studio' },
   { id: 'gestures', label: 'Gestures' },
   { id: 'settings', label: 'Settings' },
 ];
@@ -31,8 +32,10 @@ export function TopNav({
 }: TopNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const isLiveRoute = activeRoute === 'dashboard' || activeRoute === 'playground';
-  const isMobileMode = isLiveRoute && inputMode === 'mobile-screen';
+  const isLiveRoute =
+    activeRoute === 'dashboard' || activeRoute === 'playground' || activeRoute === 'studio';
+  const isMobileMode =
+    (activeRoute === 'dashboard' || activeRoute === 'playground') && inputMode === 'mobile-screen';
   const isCameraRunning =
     cameraStatus === 'active' || cameraStatus === 'requesting' || cameraStatus === 'loading-model';
   const isMobileActive =
@@ -65,7 +68,7 @@ export function TopNav({
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/92 backdrop-blur-md">
-      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 lg:gap-8 px-5 sm:px-6 lg:px-8">
         {/* Zone 1: Single text element wordmark */}
         <button
           type="button"
@@ -78,8 +81,8 @@ export function TopNav({
           Kinetix
         </button>
 
-        {/* Zone 2: 5 concise single-line navigation links */}
-        <nav className="hidden md:flex items-center gap-7" aria-label="Primary navigation">
+        {/* Zone 2: 6 concise single-line navigation links */}
+        <nav className="hidden md:flex items-center gap-4 lg:gap-6" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const active = activeRoute === item.id;
             return (

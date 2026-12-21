@@ -1,4 +1,4 @@
-export type AppRoute = 'overview' | 'dashboard' | 'playground' | 'gestures' | 'settings';
+export type AppRoute = 'overview' | 'dashboard' | 'playground' | 'studio' | 'gestures' | 'settings';
 
 export type CameraStatus =
   | 'stopped'

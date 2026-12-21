@@ -22,6 +22,7 @@ import {
   FingerCountSmoother,
   getPalmCenter,
 } from './fingerCounter';
+import type { RawHandData } from '../types/studio';
 import { VirtualMouseGestureEngine, type GestureActionEvent } from './gestureEngine';
 
 export interface CursorDomState {
@@ -38,6 +39,8 @@ interface UseHandTrackerOptions {
   settings: UserSettings;
   onGestureAction: (event: GestureActionEvent) => void;
   onCursorFrame: (state: CursorDomState) => void;
+  onHandsFrame?: (hands: RawHandData[]) => void;
+  suppressVirtualMouse?: boolean;
 }
 
 export interface VideoDeviceOption {
@@ -179,7 +182,13 @@ async function createHandLandmarkerInstance(): Promise<{
   throw lastError ?? new Error('Unable to load MediaPipe Hand Landmarker model.');
 }
 
-export function useHandTracker({ settings, onGestureAction, onCursorFrame }: UseHandTrackerOptions) {
+export function useHandTracker({
+  settings,
+  onGestureAction,
+  onCursorFrame,
+  onHandsFrame,
+  suppressVirtualMouse = false,
+}: UseHandTrackerOptions) {
   const [cameraStatus, setCameraStatus] = useState<CameraStatus>('stopped');
   const [errorInfo, setErrorInfo] = useState<CameraErrorInfo | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() => createEmptyTelemetry());
@@ -210,6 +219,12 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
 
   const onCursorFrameRef = useRef(onCursorFrame);
   onCursorFrameRef.current = onCursorFrame;
+
+  const onHandsFrameRef = useRef(onHandsFrame);
+  onHandsFrameRef.current = onHandsFrame;
+
+  const suppressMouseRef = useRef(suppressVirtualMouse);
+  suppressMouseRef.current = suppressVirtualMouse;
 
   const fingerSmootherRef = useRef(new FingerCountSmoother());
   const gestureEngineRef = useRef(new VirtualMouseGestureEngine());
@@ -314,6 +329,7 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
     }
 
     clearCanvas();
+    onHandsFrameRef.current?.([]);
 
     onCursorFrameRef.current({
       x: 0,
@@ -453,6 +469,9 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
         let isPinching = false;
         let isRightPinching = false;
 
+        const rawHandsForStudio: RawHandData[] = [];
+        const suppressMouse = suppressMouseRef.current;
+
         for (const h of parsedHands) {
           seenLabels.add(h.label);
           const rawFingers = detectRawFingerStates(h.landmarks);
@@ -460,13 +479,24 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
           const count = countExtendedFingers(smoothedFingers);
           const palm = getPalmCenter(h.landmarks);
           const indexTip = h.landmarks[8];
+          const thumbTip = h.landmarks[4];
 
-          const isControl = controlHand?.label === h.label;
-          let pinchRatio = 1;
-          let handPinching = false;
+          // Compute normalized pinch ratio independent of hand distance from camera
+          const wrist = h.landmarks[0];
+          const midMcp = h.landmarks[9];
+          const palmScale = Math.max(
+            0.04,
+            Math.hypot(midMcp.x - wrist.x, midMcp.y - wrist.y)
+          );
+          const thumbIndexDist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+          let pinchRatio = thumbIndexDist / palmScale;
+          const pinchThreshold = 0.44 * (0.75 + cfg.gestureSensitivity * 0.25);
+          let handPinching = pinchRatio < pinchThreshold;
           let handRightPinching = false;
 
-          if (isControl) {
+          const isControl = controlHand?.label === h.label;
+
+          if (isControl && !suppressMouse) {
             lastSeenHandRef.current = nowMs;
             const out = gestureEngineRef.current.process(
               h.landmarks,
@@ -491,6 +521,8 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
             for (const evt of out.events) {
               onGestureActionRef.current(evt);
             }
+          } else if (isControl) {
+            lastSeenHandRef.current = nowMs;
           }
 
           const target = h.label === 'Left' ? leftHand : rightHand;
@@ -501,6 +533,19 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
           target.palmCenter = palm;
           target.indexTip = { x: indexTip.x, y: indexTip.y };
           target.pinchRatio = pinchRatio;
+
+          rawHandsForStudio.push({
+            label: h.label,
+            confidence: h.confidence,
+            landmarks: h.landmarks,
+            fingerCount: count,
+            fingers: smoothedFingers,
+            palmCenter: palm,
+            indexTip: { x: indexTip.x, y: indexTip.y },
+            thumbTip: { x: thumbTip.x, y: thumbTip.y },
+            pinchRatio,
+            isPinching: handPinching,
+          });
 
           renderedHands.push({
             label: h.label,
@@ -513,12 +558,15 @@ export function useHandTracker({ settings, onGestureAction, onCursorFrame }: Use
           });
         }
 
+        // Emit raw 21-landmark hand data to 3D Gesture Studio without React re-renders
+        onHandsFrameRef.current?.(rawHandsForStudio);
+
         // Clear smoother buffers for hands no longer visible
         if (!seenLabels.has('Left')) fingerSmootherRef.current.reset('Left');
         if (!seenLabels.has('Right')) fingerSmootherRef.current.reset('Right');
 
-        if (parsedHands.length === 0) {
-          if (nowMs - lastSeenHandRef.current > 240) {
+        if (parsedHands.length === 0 || suppressMouse) {
+          if (parsedHands.length === 0 && nowMs - lastSeenHandRef.current > 240) {
             gestureEngineRef.current.handleTrackingLost((evt) => {
               onGestureActionRef.current(evt);
             });

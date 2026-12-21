@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { DashboardView } from './components/DashboardView';
 import { GestureGuideView } from './components/GestureDiagrams';
+import { GestureStudioView } from './components/GestureStudioView';
 import type { InteractiveWorkspaceHandle } from './components/InteractiveWorkspace';
 import { LandingView } from './components/LandingView';
 import { SettingsView } from './components/SettingsView';
@@ -11,6 +12,7 @@ import {
 } from './components/VirtualCursorOverlay';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './config/defaults';
 import { useMobileStream } from './hooks/useMobileStream';
+import type { RawHandData } from './types/studio';
 import type { AppRoute, GestureEventLog, InputMode, UserSettings } from './types/vision';
 import type { GestureActionEvent } from './vision/gestureEngine';
 import { useHandTracker } from './vision/useHandTracker';
@@ -41,6 +43,10 @@ export default function App() {
 
   const cursorOverlayRef = useRef<VirtualCursorHandle | null>(null);
   const workspaceRef = useRef<InteractiveWorkspaceHandle | null>(null);
+  const rawHandsRef = useRef<RawHandData[]>([]);
+  const handleHandsFrame = useCallback((hands: RawHandData[]) => {
+    rawHandsRef.current = hands;
+  }, []);
 
   const appendLog = useCallback(
     (gesture: GestureEventLog['gesture'], target: string, detail?: string) => {
@@ -131,6 +137,8 @@ export default function App() {
     onCursorFrame: (state) => {
       cursorOverlayRef.current?.update(state);
     },
+    onHandsFrame: handleHandsFrame,
+    suppressVirtualMouse: activeRoute === 'studio',
   });
 
   const mobileStream = useMobileStream();
@@ -139,9 +147,12 @@ export default function App() {
     (route: AppRoute) => {
       setActiveRoute(route);
       window.scrollTo({ top: 0, behavior: 'auto' });
-      // Release camera & mobile stream cleanly whenever user leaves Dashboard / Playground
-      if (route !== 'dashboard' && route !== 'playground') {
+      // Release camera cleanly whenever user leaves Dashboard, Playground, or 3D Studio
+      if (route !== 'dashboard' && route !== 'playground' && route !== 'studio') {
         tracker.stopCamera();
+        rawHandsRef.current = [];
+      }
+      if (route !== 'dashboard' && route !== 'playground') {
         void mobileStream.disconnect();
       }
     },
@@ -256,6 +267,30 @@ export default function App() {
           />
         )}
 
+        {activeRoute === 'studio' && (
+          <GestureStudioView
+            cameraStatus={tracker.cameraStatus}
+            errorInfo={tracker.errorInfo}
+            sourceType={tracker.sourceType}
+            cameraLabel={tracker.telemetry.cameraLabel}
+            userSettings={settings}
+            availableCameras={tracker.availableCameras}
+            selectedDeviceId={tracker.selectedDeviceId}
+            attachVideoElement={tracker.attachVideoElement}
+            canvasRef={tracker.canvasRef}
+            rawHandsRef={rawHandsRef}
+            onStartCamera={() => void tracker.startCamera()}
+            onStartWindowCapture={() => void tracker.startWindowCapture()}
+            onStopCamera={() => {
+              tracker.stopCamera();
+              rawHandsRef.current = [];
+            }}
+            onFlipFacingMode={handleFlipFacingMode}
+            onSelectCamera={(id) => void tracker.selectCamera(id)}
+            onRefreshCameras={tracker.refreshDevices}
+          />
+        )}
+
         {activeRoute === 'gestures' && (
           <GestureGuideView onOpenDashboard={() => handleNavigate('dashboard')} />
         )}
@@ -277,6 +312,13 @@ export default function App() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 text-xs text-slate-500 sm:px-6 lg:px-8">
           <span>Kinetix · Browser-local hand tracking powered by MediaPipe Tasks Vision</span>
           <div className="flex items-center gap-5">
+            <button
+              type="button"
+              onClick={() => handleNavigate('studio')}
+              className="hover:text-slate-900 transition-colors cursor-pointer"
+            >
+              3D Gesture Studio
+            </button>
             <button
               type="button"
               onClick={() => handleNavigate('gestures')}

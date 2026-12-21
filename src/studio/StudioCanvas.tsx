@@ -1250,6 +1250,10 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
     let lastLighting: LightingPreset = lightingRef.current;
     let lastQuality: GraphicsQuality = settingsRef.current.graphicsQuality;
     let lastHandPointMs = 0;
+    let lastHandBurstMs = 0;
+    let lastGalaxyPauseMs = 0;
+    let openPalmTriggeredThisHold = false;
+    let lastHandPinchDrawMs = 0;
 
     function afterDraw(cb: () => void): void {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1329,11 +1333,12 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
         applyLightingPreset(lastLighting);
       }
 
-      // Process real two-hand MediaPipe frame
+      // Process real two-hand MediaPipe frame with dt-independent adaptive smoothing
       const handFrame = gestureProcessor.process(
         rawHandsRef.current,
         cfg,
-        mirrorRef.current
+        mirrorRef.current,
+        dt
       );
 
       // Handle burst / reset triggers from buttons or keyboard
@@ -1399,7 +1404,8 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
           attractorHalo.visible = false;
         }
 
-        if (handFrame.pinchJustStarted && activeMode === 'particles') {
+        if (handFrame.pinchJustStarted && activeMode === 'particles' && nowMs - lastHandBurstMs > 750) {
+          lastHandBurstMs = nowMs;
           particleBurstEnergy = 0.65;
           studioSound.playBurst(cfg.enableSound);
         }
@@ -1516,21 +1522,21 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
             }
           }
 
-          // Pinch grabs & moves selected object
-          if (handFrame.gesture === 'pinch' && selectedMesh) {
+          // Pinch grabs & moves selected object (uses sticky hysteresis state)
+          if (handFrame.isPinching && selectedMesh) {
             grabbingObjId = selectedMesh.userData.objectId;
             if (_raycaster.ray.intersectPlane(_plane, _v3A)) {
               const nextX = THREE.MathUtils.clamp(_v3A.x, -5.5, 5.5);
               const nextY = THREE.MathUtils.clamp(_v3A.y, -0.75, 4.2);
-              selectedMesh.position.x = THREE.MathUtils.damp(selectedMesh.position.x, nextX, 10, dt);
-              selectedMesh.position.y = THREE.MathUtils.damp(selectedMesh.position.y, nextY, 10, dt);
+              selectedMesh.position.x = THREE.MathUtils.damp(selectedMesh.position.x, nextX, 11, dt);
+              selectedMesh.position.y = THREE.MathUtils.damp(selectedMesh.position.y, nextY, 11, dt);
             }
           } else if (handFrame.gesture === 'open-palm') {
             grabbingObjId = null;
           } else if (selectedMesh && handFrame.handsDetected === 1 && handFrame.gesture !== 'point') {
             // Move hand horizontally/vertically to rotate selected object
-            selectedMesh.rotation.y += handFrame.deltaX * cfg.rotationSensitivity * 4.5;
-            selectedMesh.rotation.x += handFrame.deltaY * cfg.rotationSensitivity * 3.5;
+            selectedMesh.rotation.y += handFrame.deltaX * cfg.rotationSensitivity * 4.2;
+            selectedMesh.rotation.x += handFrame.deltaY * cfg.rotationSensitivity * 3.2;
           }
         } else {
           pointerCursor3D.visible = false;
@@ -1576,8 +1582,16 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
         gGeo.setDrawRange(0, drawStars);
         activeParticleCount = drawStars;
 
-        // Open palm pauses/resumes galaxy rotation
-        if (handFrame.openPalmJustStarted) {
+        // Hold open palm briefly (~320ms) with cooldown so raising hand doesn't accidentally pause
+        if (handFrame.gesture !== 'open-palm' || handFrame.handsDetected !== 1) {
+          openPalmTriggeredThisHold = false;
+        } else if (
+          !openPalmTriggeredThisHold &&
+          handFrame.openPalmHeldMs >= 320 &&
+          nowMs - lastGalaxyPauseMs > 1100
+        ) {
+          openPalmTriggeredThisHold = true;
+          lastGalaxyPauseMs = nowMs;
           pausedRef.current = !pausedRef.current;
           studioSound.playToggle(cfg.enableSound, !pausedRef.current);
         }
@@ -1717,7 +1731,8 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
             ribbon.geo.attributes.position.needsUpdate = true;
           });
 
-          if (handFrame.pinchJustStarted) {
+          if (handFrame.pinchJustStarted && nowMs - lastHandBurstMs > 550) {
+            lastHandBurstMs = nowMs;
             spawnBurstAt(palmWorldX, palmWorldY, 0, 80);
             studioSound.playBurst(cfg.enableSound);
           }
@@ -1820,6 +1835,8 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
           if (handFrame.handsDetected === 2) {
             // Two hands end stroke and gently rotate the 3D artwork / zoom camera
             endDrawStroke();
+            drawNibRingMat.color.set('#38bdf8');
+            drawNibRingMat.opacity = 0.7;
             drawStrokesContainer.rotation.y += handFrame.deltaX * cfg.rotationSensitivity * 2.4;
             if (Math.abs(handFrame.twoHandDelta) > 0.002) {
               _v3B.copy(camera.position).sub(controls.target);
@@ -1831,15 +1848,18 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
               _v3B.setLength(nextLen);
               camera.position.copy(controls.target).add(_v3B);
             }
-          } else if (hasPoint && handFrame.gesture === 'pinch') {
+          } else if (hasPoint && handFrame.isPinching) {
+            lastHandPinchDrawMs = nowMs;
             drawNibRingMat.color.set(drawColorRef.current);
-            drawNibRingMat.opacity = 0.95;
+            drawNibRingMat.opacity = 1.0;
+            drawNibRing.scale.setScalar(Math.max(0.85, (drawBrushSizeRef.current / 0.08) * 1.25));
             drawStrokesContainer.worldToLocal(_v3A);
             appendDrawPoint(_v3A.x, _v3A.y, _v3A.z);
           } else {
-            drawNibRingMat.color.set('#ffffff');
+            drawNibRingMat.color.set(handFrame.gesture === 'open-palm' ? '#fbbf24' : '#ffffff');
             drawNibRingMat.opacity = 0.55;
-            if (!mouseDown) {
+            // Short grace period (120ms) prevents brief tracking blinks from splitting a stroke
+            if (!mouseDown && nowMs - lastHandPinchDrawMs > 120) {
               endDrawStroke();
             }
           }
@@ -1856,6 +1876,9 @@ export const StudioCanvas = forwardRef<StudioActionHandle, StudioCanvasProps>(fu
             drawNibRingMat.opacity = mouseDown ? 0.95 : 0.55;
           }
         } else {
+          if (!mouseDown && nowMs - lastHandPinchDrawMs > 160) {
+            endDrawStroke();
+          }
           drawNib.visible = false;
           drawNibRing.visible = false;
         }

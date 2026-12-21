@@ -181,6 +181,80 @@ const GESTURE_LABELS: Record<StudioGestureType, string> = {
   'two-hand-compress': 'Two-Hand Compress',
 };
 
+const MODE_GESTURE_GUIDE: Record<
+  StudioMode,
+  Array<{ match: StudioGestureType[]; pose: string; action: string }>
+> = {
+  draw: [
+    { match: ['pinch'], pose: 'Pinch (Thumb + Index)', action: 'Draw smooth 3D tube' },
+    { match: ['point'], pose: 'Index Finger Up', action: 'Aim glowing nib' },
+    { match: ['open-palm'], pose: 'Open Palm (4+ fingers)', action: 'Lift pen / stop stroke' },
+    { match: ['two-hand-expand', 'two-hand-compress'], pose: 'Two Hands', action: 'Rotate art & zoom' },
+  ],
+  particles: [
+    { match: ['open-palm'], pose: 'Open Palm', action: 'Expand formation' },
+    { match: ['fist'], pose: 'Closed Fist', action: 'Gather tightly' },
+    { match: ['pinch'], pose: 'Pinch', action: 'Attract & burst' },
+    { match: ['two-hand-expand', 'two-hand-compress'], pose: 'Two Hands', action: 'Scale apart / together' },
+  ],
+  objects: [
+    { match: ['point'], pose: 'Index Finger Up', action: 'Point to select' },
+    { match: ['pinch'], pose: 'Pinch', action: 'Grab & move object' },
+    { match: ['idle', 'fist'], pose: 'Move Hand', action: 'Rotate selected' },
+    { match: ['open-palm'], pose: 'Open Palm', action: 'Release object' },
+  ],
+  galaxy: [
+    { match: ['idle', 'point', 'fist'], pose: 'Move Hand', action: 'Rotate galaxy' },
+    { match: ['pinch'], pose: 'Pinch + Up / Down', action: 'Zoom in / out' },
+    { match: ['open-palm'], pose: 'Hold Open Palm', action: 'Pause / resume spin' },
+    { match: ['two-hand-expand', 'two-hand-compress'], pose: 'Two Hands', action: 'Tilt & zoom view' },
+  ],
+  magic: [
+    { match: ['idle', 'open-palm', 'point'], pose: 'Wave Fingertips', action: 'Trails & neon ribbons' },
+    { match: ['pinch'], pose: 'Pinch', action: 'Explosion & wave ring' },
+    { match: ['two-hand-expand', 'two-hand-compress'], pose: 'Two Hands', action: 'Dual-hand ribbons' },
+  ],
+};
+
+function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): string {
+  if (telemetry.handsDetected === 0) {
+    if (mode === 'draw') return 'Pinch hand (or drag mouse) to draw in 3D · Two hands rotate · Switch to Orbit to spin';
+    if (mode === 'particles') return 'Move hand: interact · Pinch: attract · Fist: gather · Open palm: expand';
+    if (mode === 'objects') return 'Point: select · Pinch: grab & move · Move hand: rotate · Two hands: zoom';
+    if (mode === 'galaxy') return 'Move hand: rotate · Pinch: zoom · Hold open palm: pause · Two hands: tilt';
+    return 'Wave fingertips: trails & ribbons · Pinch or click: burst & energy wave';
+  }
+  if (telemetry.handsDetected === 2) {
+    return mode === 'draw'
+      ? 'Two hands active — Move left/right to rotate drawing, apart/together to zoom'
+      : 'Two hands active — Move apart/together to zoom or scale';
+  }
+  switch (mode) {
+    case 'draw':
+      if (telemetry.gesture === 'pinch') return 'Pinch held — Drawing smooth 3D stroke';
+      if (telemetry.gesture === 'open-palm') return 'Open palm — Pen lifted';
+      if (telemetry.gesture === 'point') return 'Index finger aiming — Pinch thumb + index to draw';
+      return 'Hand tracked — Pinch thumb + index to draw';
+    case 'particles':
+      if (telemetry.gesture === 'pinch') return 'Pinch active — Attracting particles';
+      if (telemetry.gesture === 'open-palm') return 'Open palm — Expanding particles';
+      if (telemetry.gesture === 'fist') return 'Closed fist — Gathering particles';
+      return 'Move hand to push and spin particles';
+    case 'objects':
+      if (telemetry.gesture === 'pinch') return 'Pinch held — Moving selected object';
+      if (telemetry.gesture === 'point') return 'Index finger — Aim at an object to select';
+      if (telemetry.gesture === 'open-palm') return 'Open palm — Object released';
+      return 'Move hand to rotate selected object';
+    case 'galaxy':
+      if (telemetry.gesture === 'pinch') return 'Pinch held — Move up/down to zoom';
+      if (telemetry.gesture === 'open-palm') return 'Open palm — Hold briefly to pause/resume';
+      return 'Move hand to orbit the galaxy';
+    case 'magic':
+      if (telemetry.gesture === 'pinch') return 'Pinch — Energy burst triggered!';
+      return 'Wave fingertips to paint trails & ribbons';
+  }
+}
+
 const INITIAL_OBJECTS: DesignerObjectSpec[] = [
   {
     id: 'obj-initial-knot',
@@ -626,19 +700,30 @@ export function GestureStudioView({
                 onTelemetry={setTelemetry}
               />
 
-              {/* Lightweight corner hint (solid/translucent background, NO backdrop-filter) */}
+              {/* Live corner instruction badge (solid/translucent background, NO backdrop-filter) */}
               <div
-                className={`pointer-events-none absolute left-3 top-3 rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                className={`pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-medium ${
                   isDarkCanvas
-                    ? 'bg-slate-950/75 text-sky-100 border border-sky-400/20'
+                    ? telemetry.gesture === 'pinch'
+                      ? 'bg-cyan-950/85 text-cyan-100 border border-cyan-400/50'
+                      : 'bg-slate-950/80 text-sky-100 border border-sky-400/25'
+                    : telemetry.gesture === 'pinch'
+                    ? 'bg-sky-600 text-white border border-sky-700 shadow-xs'
                     : 'bg-white/95 text-slate-700 border border-slate-200 shadow-xs'
                 }`}
               >
-                {mode === 'draw' && 'Pinch hand (or drag mouse) to draw in 3D · Two hands rotate · Switch to Orbit to spin'}
-                {mode === 'particles' && 'Move hand: push/interact · Pinch: attract · Fist: gather · Open palm: expand'}
-                {mode === 'objects' && 'Point: select · Pinch: grab & move · Move hand: rotate · Two hands: zoom'}
-                {mode === 'galaxy' && 'Move hand: rotate · Pinch: zoom · Two hands: tilt & zoom · Open palm: pause'}
-                {mode === 'magic' && 'Move fingertips: trails & ribbons · Pinch or click: burst & energy wave'}
+                <span
+                  className={`h-2 w-2 rounded-full shrink-0 ${
+                    telemetry.handsDetected === 0
+                      ? 'bg-slate-400'
+                      : telemetry.gesture === 'pinch'
+                      ? 'bg-emerald-400'
+                      : telemetry.gesture === 'open-palm'
+                      ? 'bg-amber-400'
+                      : 'bg-cyan-400'
+                  }`}
+                />
+                <span>{getLiveActionHint(mode, telemetry)}</span>
               </div>
             </div>
 
@@ -1189,9 +1274,22 @@ export function GestureStudioView({
                         {hand.detected ? `${hand.fingerCount} fingers · ${GESTURE_LABELS[hand.gesture]}` : 'Not detected'}
                       </p>
                       {hand.detected && (
-                        <p className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
-                          Pinch: {hand.pinchDistance.toFixed(2)}
-                        </p>
+                        <div className="mt-1.5 space-y-0.5">
+                          <div className="flex items-center justify-between font-mono text-[10px] text-slate-500 tabular-nums">
+                            <span>Pinch</span>
+                            <span>{hand.pinchDistance.toFixed(2)}</span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full transition-all duration-75 ${
+                                hand.gesture === 'pinch' ? 'bg-emerald-500' : 'bg-sky-500'
+                              }`}
+                              style={{
+                                width: `${Math.max(8, Math.min(100, Math.round((1 - Math.min(1.2, hand.pinchDistance) / 1.2) * 100)))}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
                       )}
                     </div>
                   );
@@ -1213,6 +1311,32 @@ export function GestureStudioView({
                   </span>
                 </div>
               )}
+
+              {/* Mode-specific live gesture cheat-sheet */}
+              <div className="border-t border-slate-100 pt-2.5 space-y-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Gesture Guide · {MODE_TABS.find((t) => t.id === mode)?.label}
+                </p>
+                {MODE_GESTURE_GUIDE[mode].map((item) => {
+                  const isActive =
+                    telemetry.handsDetected > 0 && item.match.includes(telemetry.gesture);
+                  return (
+                    <div
+                      key={item.pose}
+                      className={`flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11px] transition-colors ${
+                        isActive
+                          ? 'bg-sky-50 text-sky-800 border border-sky-200 font-semibold'
+                          : 'text-slate-600 border border-transparent'
+                      }`}
+                    >
+                      <span className="truncate">{item.pose}</span>
+                      <span className={`shrink-0 text-[10px] ${isActive ? 'text-sky-700' : 'text-slate-400'}`}>
+                        {item.action}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </section>
 
             {/* Collapsible Gesture & Performance Settings */}

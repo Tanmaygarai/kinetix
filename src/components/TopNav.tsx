@@ -17,6 +17,7 @@ const NAV_ITEMS: Array<{ id: AppRoute; label: string }> = [
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'playground', label: 'Playground' },
   { id: 'studio', label: '3D Gesture Studio' },
+  { id: 'scanner', label: 'Object Scanner' },
   { id: 'gestures', label: 'Gestures' },
   { id: 'settings', label: 'Settings' },
 ];
@@ -33,7 +34,10 @@ export function TopNav({
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const isLiveRoute =
-    activeRoute === 'dashboard' || activeRoute === 'playground' || activeRoute === 'studio';
+    activeRoute === 'dashboard' ||
+    activeRoute === 'playground' ||
+    activeRoute === 'studio' ||
+    activeRoute === 'scanner';
   const isMobileMode =
     (activeRoute === 'dashboard' || activeRoute === 'playground') && inputMode === 'mobile-screen';
   const isCameraRunning =
@@ -81,8 +85,8 @@ export function TopNav({
           Kinetix
         </button>
 
-        {/* Zone 2: 6 concise single-line navigation links */}
-        <nav className="hidden md:flex items-center gap-4 lg:gap-6" aria-label="Primary navigation">
+        {/* Zone 2: Single-line navigation links */}
+        <nav className="hidden md:flex items-center gap-3.5 lg:gap-5" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const active = activeRoute === item.id;
             return (

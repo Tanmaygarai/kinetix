@@ -4,6 +4,7 @@ import { GestureGuideView } from './components/GestureDiagrams';
 import { GestureStudioView } from './components/GestureStudioView';
 import type { InteractiveWorkspaceHandle } from './components/InteractiveWorkspace';
 import { LandingView } from './components/LandingView';
+import { ObjectScannerView } from './components/ObjectScannerView';
 import { SettingsView } from './components/SettingsView';
 import { TopNav } from './components/TopNav';
 import {
@@ -138,7 +139,7 @@ export default function App() {
       cursorOverlayRef.current?.update(state);
     },
     onHandsFrame: handleHandsFrame,
-    suppressVirtualMouse: activeRoute === 'studio',
+    suppressVirtualMouse: activeRoute === 'studio' || activeRoute === 'scanner',
   });
 
   const mobileStream = useMobileStream();
@@ -147,8 +148,13 @@ export default function App() {
     (route: AppRoute) => {
       setActiveRoute(route);
       window.scrollTo({ top: 0, behavior: 'auto' });
-      // Release camera cleanly whenever user leaves Dashboard, Playground, or 3D Studio
-      if (route !== 'dashboard' && route !== 'playground' && route !== 'studio') {
+      // Release camera cleanly whenever user leaves Dashboard, Playground, 3D Studio, or Scanner
+      if (
+        route !== 'dashboard' &&
+        route !== 'playground' &&
+        route !== 'studio' &&
+        route !== 'scanner'
+      ) {
         tracker.stopCamera();
         rawHandsRef.current = [];
       }
@@ -291,6 +297,28 @@ export default function App() {
           />
         )}
 
+        {activeRoute === 'scanner' && (
+          <ObjectScannerView
+            cameraStatus={tracker.cameraStatus}
+            errorInfo={tracker.errorInfo}
+            sourceType={tracker.sourceType}
+            cameraLabel={tracker.telemetry.cameraLabel}
+            userSettings={settings}
+            availableCameras={tracker.availableCameras}
+            selectedDeviceId={tracker.selectedDeviceId}
+            attachVideoElement={tracker.attachVideoElement}
+            onStartCamera={() => void tracker.startCamera()}
+            onStartWindowCapture={() => void tracker.startWindowCapture()}
+            onStopCamera={() => {
+              tracker.stopCamera();
+              rawHandsRef.current = [];
+            }}
+            onFlipFacingMode={handleFlipFacingMode}
+            onSelectCamera={(id) => void tracker.selectCamera(id)}
+            onRefreshCameras={tracker.refreshDevices}
+          />
+        )}
+
         {activeRoute === 'gestures' && (
           <GestureGuideView onOpenDashboard={() => handleNavigate('dashboard')} />
         )}
@@ -318,6 +346,13 @@ export default function App() {
               className="hover:text-slate-900 transition-colors cursor-pointer"
             >
               3D Gesture Studio
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNavigate('scanner')}
+              className="hover:text-slate-900 transition-colors cursor-pointer"
+            >
+              Object Scanner
             </button>
             <button
               type="button"

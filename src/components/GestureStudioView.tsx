@@ -20,6 +20,7 @@ import {
   Minimize2,
   MonitorUp,
   Move,
+  Music,
   Orbit,
   Pause,
   PenTool,
@@ -33,6 +34,7 @@ import {
   Sparkles,
   Square,
   SwitchCamera,
+  Swords,
   Trash2,
   Type,
   Undo2,
@@ -50,6 +52,8 @@ import {
   type MutableRefObject,
   type RefObject,
 } from 'react';
+import { AirMusicCanvas } from '../studio/AirMusicCanvas';
+import { AirSlashCanvas } from '../studio/AirSlashCanvas';
 import {
   AIR_WRITE_COLORS,
   AirWritingCanvas,
@@ -61,6 +65,7 @@ import {
   type AirWritingHandle,
 } from '../studio/AirWritingCanvas';
 import type { AirOcrResult } from '../studio/airOcrService';
+import { GestureTrainerCanvas } from '../studio/GestureTrainerCanvas';
 import { StudioCanvas } from '../studio/StudioCanvas';
 import { studioSound } from '../studio/soundEffects';
 import type {
@@ -135,6 +140,9 @@ function saveStudioSettings(next: StudioSettings): void {
 
 const MODE_TABS: Array<{ id: StudioMode; label: string; icon: typeof Sparkles }> = [
   { id: 'airwrite', label: 'Air Writing', icon: PenTool },
+  { id: 'music', label: 'Air Piano & Beats', icon: Music },
+  { id: 'slash', label: 'Hand Slash', icon: Swords },
+  { id: 'trainer', label: 'Gesture Trainer', icon: Hand },
   { id: 'draw', label: '3D Draw', icon: Pencil },
   { id: 'particles', label: 'Particle Art', icon: Sparkles },
   { id: 'objects', label: '3D Object Designer', icon: Box },
@@ -201,6 +209,10 @@ const GESTURE_LABELS: Record<StudioGestureType, string> = {
   pinch: 'Pinch',
   point: 'Index Point',
   peace: 'Peace (V-Sign)',
+  'swipe-left': 'Swipe Left',
+  'swipe-right': 'Swipe Right',
+  'swipe-up': 'Swipe Up',
+  'swipe-down': 'Swipe Down',
   'two-hand-expand': 'Two-Hand Expand',
   'two-hand-compress': 'Two-Hand Compress',
 };
@@ -215,6 +227,18 @@ const MODE_GESTURE_GUIDE: Record<
     { match: ['peace'], pose: '2 Fingers (V-Sign)', action: 'Pause · Hold to color' },
     { match: ['open-palm'], pose: 'Open Palm (4+)', action: 'Erase ink under ring' },
     { match: ['two-hand-expand', 'two-hand-compress'], pose: 'Two Hands', action: 'Zoom/pan or L-size' },
+  ],
+  music: [
+    { match: ['open-palm', 'point'], pose: '10 Fingertips', action: 'Play keys & drum pads' },
+    { match: ['idle'], pose: 'Mouse / Touch', action: 'Click any key or pad' },
+  ],
+  slash: [
+    { match: ['point'], pose: 'Fast Index Swipe', action: 'Slice neon orbs' },
+    { match: ['idle'], pose: 'Avoid Red X Bombs', action: 'Keep combo & lives' },
+  ],
+  trainer: [
+    { match: ['open-palm', 'pinch', 'fist', 'peace'], pose: 'Hold Any Pose', action: 'Match saved gesture' },
+    { match: ['swipe-left', 'swipe-right', 'swipe-up', 'swipe-down'], pose: 'Fast Hand Swipe', action: 'Triggers swipe HUD' },
   ],
   draw: [
     { match: ['pinch'], pose: 'Pinch (Thumb + Index)', action: 'Draw smooth 3D tube' },
@@ -250,6 +274,9 @@ const MODE_GESTURE_GUIDE: Record<
 function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): string {
   if (telemetry.handsDetected === 0) {
     if (mode === 'airwrite') return '1 finger: write · Pinch: grab · 2 fingers: color · Palm: erase · 2 hands: zoom';
+    if (mode === 'music') return 'Tap keys or drum pads with all 10 fingertips (or mouse/touch)';
+    if (mode === 'slash') return 'Swipe fast with index finger to slice orbs · Avoid red X bombs';
+    if (mode === 'trainer') return 'Record any custom hand pose and assign an action';
     if (mode === 'draw') return 'Pinch hand (or drag mouse) to draw in 3D · Two hands rotate · Switch to Orbit to spin';
     if (mode === 'particles') return 'Move hand: interact · Pinch: attract · Fist: gather · Open palm: expand';
     if (mode === 'objects') return 'Point: select · Pinch: grab & move · Move hand: rotate · Two hands: zoom';
@@ -258,6 +285,9 @@ function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): st
   }
   if (telemetry.handsDetected === 2) {
     if (mode === 'airwrite') return 'Two hands — Spread to zoom/pan, or write with Right + size with Left';
+    if (mode === 'music') return 'Both hands live — Play chords and beats with all 10 fingers!';
+    if (mode === 'slash') return 'Dual blade mode active — Slash with both hands!';
+    if (mode === 'trainer') return 'Hand detected — Check wrist twist dial & saved pose matches';
     return mode === 'draw'
       ? 'Two hands active — Move left/right to rotate drawing, apart/together to zoom'
       : 'Two hands active — Move apart/together to zoom or scale';
@@ -270,6 +300,12 @@ function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): st
       if (telemetry.gesture === 'open-palm') return 'Open Palm — Wipe to erase writing';
       if (telemetry.gesture === 'fist') return 'Fist — Pen lifted (Idle)';
       return 'Show 1 finger to draw, pinch to move, palm to erase';
+    case 'music':
+      return '10-finger touch active — Tap piano keys or drum pads!';
+    case 'slash':
+      return 'Blade armed — Slash fast across glowing orbs!';
+    case 'trainer':
+      return 'Tracking hand pose, wrist angle & swipe velocity';
     case 'draw':
       if (telemetry.gesture === 'pinch') return 'Pinch held — Drawing smooth 3D stroke';
       if (telemetry.gesture === 'open-palm') return 'Open palm — Pen lifted';
@@ -880,18 +916,20 @@ export function GestureStudioView({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    (mode === 'airwrite' ? airRef.current : studioRef.current)?.togglePause()
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
-                  title="Pause / Resume"
-                >
-                  {telemetry.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-                </button>
+                {mode !== 'music' && mode !== 'slash' && mode !== 'trainer' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      (mode === 'airwrite' ? airRef.current : studioRef.current)?.togglePause()
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
+                    title="Pause / Resume"
+                  >
+                    {telemetry.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                  </button>
+                )}
 
-                {mode !== 'airwrite' && (
+                {mode !== 'airwrite' && mode !== 'music' && mode !== 'slash' && mode !== 'trainer' && (
                   <button
                     type="button"
                     onClick={() => studioRef.current?.resetCamera()}
@@ -917,15 +955,17 @@ export function GestureStudioView({
                   )}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setDockOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
-                  title="Toggle bottom controls (H)"
-                >
-                  {dockOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
-                  <span className="hidden sm:inline">Controls</span>
-                </button>
+                {mode !== 'music' && mode !== 'slash' && mode !== 'trainer' && (
+                  <button
+                    type="button"
+                    onClick={() => setDockOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
+                    title="Toggle bottom controls (H)"
+                  >
+                    {dockOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+                    <span className="hidden sm:inline">Controls</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1004,6 +1044,41 @@ export function GestureStudioView({
                     setRecSeconds(secs);
                   }}
                   onZoomChange={setAirZoom}
+                />
+              ) : mode === 'music' ? (
+                <AirMusicCanvas
+                  videoRef={webcamVideoRef}
+                  rawHandsRef={rawHandsRef}
+                  settings={studioSettings}
+                  mirrorCamera={userSettings.mirrorCamera}
+                  cameraActive={isRunning}
+                  onStartCamera={onStartCamera}
+                  onTelemetry={setTelemetry}
+                />
+              ) : mode === 'slash' ? (
+                <AirSlashCanvas
+                  videoRef={webcamVideoRef}
+                  rawHandsRef={rawHandsRef}
+                  settings={studioSettings}
+                  mirrorCamera={userSettings.mirrorCamera}
+                  cameraActive={isRunning}
+                  onStartCamera={onStartCamera}
+                  onTelemetry={setTelemetry}
+                />
+              ) : mode === 'trainer' ? (
+                <GestureTrainerCanvas
+                  videoRef={webcamVideoRef}
+                  rawHandsRef={rawHandsRef}
+                  settings={studioSettings}
+                  mirrorCamera={userSettings.mirrorCamera}
+                  cameraActive={isRunning}
+                  onStartCamera={onStartCamera}
+                  onNextMode={() => {
+                    const idx = MODE_TABS.findIndex((t) => t.id === mode);
+                    const nextTab = MODE_TABS[(idx + 1) % MODE_TABS.length];
+                    setMode(nextTab.id);
+                  }}
+                  onTelemetry={setTelemetry}
                 />
               ) : (
                 <>
@@ -1134,7 +1209,7 @@ export function GestureStudioView({
             )}
 
             {/* Collapsible Bottom Mode Control Dock (below canvas so 3D view stays clear) */}
-            {dockOpen && (
+            {dockOpen && mode !== 'music' && mode !== 'slash' && mode !== 'trainer' && (
               <div className="border-t border-slate-200 bg-slate-50/95 px-4 py-3">
                 {mode === 'airwrite' && (
                   <div className="space-y-2.5">
@@ -1677,7 +1752,7 @@ export function GestureStudioView({
           <aside
             className={
               activeFullscreen
-                ? mode === 'airwrite'
+                ? mode === 'airwrite' || mode === 'music' || mode === 'slash' || mode === 'trainer'
                   ? 'pointer-events-none fixed bottom-0 right-0 h-px w-px overflow-hidden opacity-0'
                   : 'fixed bottom-24 right-3 z-[60] w-40 sm:bottom-20 sm:right-4 sm:w-52'
                 : 'flex flex-col gap-4'

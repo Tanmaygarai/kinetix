@@ -1,0 +1,834 @@
+import {
+  Camera,
+  Music,
+  Play,
+  Square,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type RefObject,
+} from 'react';
+import type {
+  RawHandData,
+  StudioHandTelemetry,
+  StudioSettings,
+} from '../types/studio';
+import { airAudioSynth, type DrumId, type PianoVoice } from './airAudioSynth';
+import { OneEuroFilter2D } from './oneEuroFilter';
+
+type MusicInstrument = 'piano' | 'drums';
+type MusicBgMode = 'ar' | 'dark' | 'light';
+
+interface PianoKeyDef {
+  id: string;
+  label: string;
+  midiOffset: number;
+  isBlack: boolean;
+  whiteIndex: number; // position index among white keys
+}
+
+interface DrumPadDef {
+  id: DrumId;
+  label: string;
+  sub: string;
+  color: string;
+}
+
+interface FloatingNote {
+  x: number;
+  y: number;
+  vy: number;
+  label: string;
+  color: string;
+  alpha: number;
+  size: number;
+}
+
+interface HitRipple {
+  x: number;
+  y: number;
+  r: number;
+  maxR: number;
+  color: string;
+  alpha: number;
+}
+
+const WHITE_LABELS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+const WHITE_OFFSETS = [0, 2, 4, 5, 7, 9, 11];
+const BLACK_AFTER_WHITE: Record<number, { label: string; offset: number }> = {
+  0: { label: 'C#', offset: 1 },
+  1: { label: 'D#', offset: 3 },
+  3: { label: 'F#', offset: 6 },
+  4: { label: 'G#', offset: 8 },
+  5: { label: 'A#', offset: 10 },
+};
+
+const PIANO_KEYS: PianoKeyDef[] = (() => {
+  const keys: PianoKeyDef[] = [];
+  for (let oct = 0; oct < 2; oct++) {
+    for (let i = 0; i < 7; i++) {
+      const whiteIdx = oct * 7 + i;
+      keys.push({
+        id: `w-${oct}-${i}`,
+        label: WHITE_LABELS[i],
+        midiOffset: oct * 12 + WHITE_OFFSETS[i],
+        isBlack: false,
+        whiteIndex: whiteIdx,
+      });
+      const b = BLACK_AFTER_WHITE[i];
+      if (b) {
+        keys.push({
+          id: `b-${oct}-${i}`,
+          label: b.label,
+          midiOffset: oct * 12 + b.offset,
+          isBlack: true,
+          whiteIndex: whiteIdx,
+        });
+      }
+    }
+  }
+  return keys;
+})();
+
+const DRUM_PADS: DrumPadDef[] = [
+  { id: 'kick', label: 'KICK', sub: 'Deep Boom', color: '#0ea5e9' },
+  { id: 'snare', label: 'SNARE', sub: 'Crisp Hit', color: '#f43f5e' },
+  { id: 'hihat', label: 'HI-HAT', sub: 'Closed Hat', color: '#f59e0b' },
+  { id: 'clap', label: 'CLAP', sub: 'Hand Clap', color: '#a855f7' },
+  { id: 'tom', label: 'TOM', sub: 'Floor Tom', color: '#10b981' },
+  { id: 'rim', label: 'RIM', sub: 'Rim Shot', color: '#06b6d4' },
+  { id: 'crash', label: 'CRASH', sub: 'Cymbal', color: '#eab308' },
+  { id: 'bass', label: 'BASS', sub: 'Sub Drop', color: '#ec4899' },
+];
+
+const FINGERTIP_INDICES = [4, 8, 12, 16, 20];
+const HAND_CONNECTIONS: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
+interface AirMusicCanvasProps {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  rawHandsRef: MutableRefObject<RawHandData[]>;
+  settings: StudioSettings;
+  mirrorCamera: boolean;
+  cameraActive: boolean;
+  onStartCamera: () => void;
+  onTelemetry: (telemetry: StudioHandTelemetry) => void;
+}
+
+export function AirMusicCanvas({
+  videoRef,
+  rawHandsRef,
+  settings,
+  mirrorCamera,
+  cameraActive,
+  onStartCamera,
+  onTelemetry,
+}: AirMusicCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [instrument, setInstrument] = useState<MusicInstrument>('piano');
+  const [voice, setVoice] = useState<PianoVoice>('piano');
+  const [octave, setOctave] = useState<number>(4);
+  const [bgMode, setBgMode] = useState<MusicBgMode>('ar');
+  const [showSkeleton, setShowSkeleton] = useState(true);
+  const [muted, setMuted] = useState(false);
+  const [metronomeOn, setMetronomeOn] = useState(false);
+  const [bpm, setBpm] = useState(110);
+  const [lastPlayed, setLastPlayed] = useState<string>('Touch keys or wave 10 fingers');
+
+  const instrumentRef = useRef(instrument);
+  const voiceRef = useRef(voice);
+  const octaveRef = useRef(octave);
+  const bgModeRef = useRef(bgMode);
+  const showSkeletonRef = useRef(showSkeleton);
+  const mutedRef = useRef(muted);
+  const mirrorRef = useRef(mirrorCamera);
+  const settingsRef = useRef(settings);
+
+  instrumentRef.current = instrument;
+  voiceRef.current = voice;
+  octaveRef.current = octave;
+  bgModeRef.current = bgMode;
+  showSkeletonRef.current = showSkeleton;
+  mutedRef.current = muted;
+  mirrorRef.current = mirrorCamera;
+  settingsRef.current = settings;
+
+  const activeHitsRef = useRef<Map<string, number>>(new Map());
+  const fingerPrevTargetRef = useRef<Map<string, string | null>>(new Map());
+  const fingerCooldownRef = useRef<Map<string, number>>(new Map());
+  const fingerFiltersRef = useRef<Map<string, OneEuroFilter2D>>(new Map());
+  const particlesRef = useRef<FloatingNote[]>([]);
+  const ripplesRef = useRef<HitRipple[]>([]);
+  const beatFlashRef = useRef<number>(0);
+
+  // Optional BPM metronome
+  useEffect(() => {
+    if (!metronomeOn) return;
+    let step = 0;
+    const ms = Math.max(250, Math.round((60 / bpm) * 1000));
+    const tick = () => {
+      if (!mutedRef.current) {
+        airAudioSynth.playMetronomeTick(step % 4 === 0);
+      }
+      beatFlashRef.current = step % 4 === 0 ? 1 : 0.55;
+      step++;
+    };
+    tick();
+    const id = window.setInterval(tick, ms);
+    return () => window.clearInterval(id);
+  }, [bpm, metronomeOn]);
+
+  const computePianoRects = useCallback((w: number, h: number) => {
+    const padX = Math.max(12, Math.min(40, w * 0.03));
+    const boardW = w - padX * 2;
+    const boardH = Math.min(Math.max(175, h * 0.42), 300);
+    const topY = h - boardH - Math.max(66, Math.min(82, h * 0.11));
+    const whiteW = boardW / 14;
+    const blackW = whiteW * 0.6;
+    const blackH = boardH * 0.58;
+
+    return {
+      padX,
+      topY,
+      boardW,
+      boardH,
+      keys: PIANO_KEYS.map((k) => {
+        if (!k.isBlack) {
+          return {
+            ...k,
+            x: padX + k.whiteIndex * whiteW,
+            y: topY,
+            w: whiteW - 2,
+            h: boardH,
+          };
+        }
+        return {
+          ...k,
+          x: padX + (k.whiteIndex + 1) * whiteW - blackW / 2 - 1,
+          y: topY,
+          w: blackW,
+          h: blackH,
+        };
+      }),
+    };
+  }, []);
+
+  const computeDrumRects = useCallback((w: number, h: number) => {
+    const padX = Math.max(16, Math.min(60, w * 0.05));
+    const areaW = w - padX * 2;
+    const areaH = Math.min(Math.max(240, h * 0.58), 420);
+    const topY = h - areaH - Math.max(68, Math.min(84, h * 0.11));
+    const cols = 4;
+    const rows = 2;
+    const gap = Math.max(10, Math.min(18, areaW * 0.018));
+    const cellW = (areaW - gap * (cols - 1)) / cols;
+    const cellH = (areaH - gap * (rows - 1)) / rows;
+
+    return DRUM_PADS.map((pad, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      return {
+        ...pad,
+        x: padX + col * (cellW + gap),
+        y: topY + row * (cellH + gap),
+        w: cellW,
+        h: cellH,
+      };
+    });
+  }, []);
+
+  const triggerHit = useCallback(
+    (id: string, x: number, y: number, w: number, h: number, velocity = 0.8) => {
+      const now = performance.now();
+      activeHitsRef.current.set(id, now);
+      ripplesRef.current.push({
+        x,
+        y,
+        r: 8,
+        maxR: Math.max(65, Math.min(130, w * 0.1)),
+        color: '#38bdf8',
+        alpha: 0.9,
+      });
+
+      if (instrumentRef.current === 'piano') {
+        const key = PIANO_KEYS.find((k) => k.id === id);
+        if (!key) return;
+        const baseMidi = (octaveRef.current + 1) * 12;
+        const midi = baseMidi + key.midiOffset;
+        const noteOctave = Math.floor(midi / 12) - 1;
+        const label = `${key.label}${noteOctave}`;
+        if (!mutedRef.current) {
+          airAudioSynth.playNote(midi, voiceRef.current, velocity);
+        }
+        setLastPlayed(`Note: ${label}`);
+        particlesRef.current.push({
+          x,
+          y: Math.min(y, h - 180),
+          vy: -1.8 - Math.random() * 1.4,
+          label,
+          color: key.isBlack ? '#a78bfa' : '#38bdf8',
+          alpha: 1,
+          size: 16,
+        });
+      } else {
+        const pad = DRUM_PADS.find((d) => d.id === id);
+        if (!pad) return;
+        if (!mutedRef.current) {
+          airAudioSynth.playDrum(pad.id);
+        }
+        setLastPlayed(`Beat: ${pad.label}`);
+        particlesRef.current.push({
+          x,
+          y,
+          vy: -2.2 - Math.random() * 1.1,
+          label: pad.label,
+          color: pad.color,
+          alpha: 1,
+          size: 18,
+        });
+      }
+    },
+    []
+  );
+
+  const hitTestPoint = useCallback(
+    (px: number, py: number, w: number, h: number): string | null => {
+      if (instrumentRef.current === 'piano') {
+        const { keys } = computePianoRects(w, h);
+        // Check black keys first since they sit above white keys
+        for (const k of keys) {
+          if (k.isBlack && px >= k.x && px <= k.x + k.w && py >= k.y && py <= k.y + k.h) {
+            return k.id;
+          }
+        }
+        for (const k of keys) {
+          if (!k.isBlack && px >= k.x && px <= k.x + k.w && py >= k.y && py <= k.y + k.h) {
+            return k.id;
+          }
+        }
+        return null;
+      }
+      const pads = computeDrumRects(w, h);
+      for (const p of pads) {
+        if (px >= p.x && px <= p.x + p.w && py >= p.y && py <= p.y + p.h) {
+          return p.id;
+        }
+      }
+      return null;
+    },
+    [computeDrumRects, computePianoRects]
+  );
+
+  // Mouse / touch pointer fallback
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const hit = hitTestPoint(px, py, rect.width, rect.height);
+      if (hit) {
+        triggerHit(hit, px, py, rect.width, rect.height, 0.85);
+      }
+    },
+    [hitTestPoint, triggerHit]
+  );
+
+  // Main render & 10-finger tracking loop
+  useEffect(() => {
+    let rafId = 0;
+    let lastTime = performance.now();
+    let fpsFrames = 0;
+    let fpsTimer = lastTime;
+    let currentFps = 0;
+    let lastTelemetryPush = 0;
+
+    const loop = (now: number) => {
+      rafId = window.requestAnimationFrame(loop);
+      const canvas = canvasRef.current;
+      const container = containerRef.current;
+      if (!canvas || !container) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w === 0 || h === 0) return;
+
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      fpsFrames++;
+      if (now - fpsTimer >= 500) {
+        currentFps = Math.round((fpsFrames * 1000) / (now - fpsTimer));
+        fpsFrames = 0;
+        fpsTimer = now;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      // 1. Background
+      const bg = bgModeRef.current;
+      const video = videoRef.current;
+      if (bg === 'ar' && video && video.readyState >= 2 && video.videoWidth > 0) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const scale = Math.max(w / vw, h / vh);
+        const dw = vw * scale;
+        const dh = vh * scale;
+        const dx = (w - dw) / 2;
+        const dy = (h - dh) / 2;
+
+        ctx.save();
+        if (mirrorRef.current) {
+          ctx.translate(w, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(video, dx, dy, dw, dh);
+        ctx.restore();
+
+        // Subtle dark scrim so glowing keys/pads pop cleanly
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.36)';
+        ctx.fillRect(0, 0, w, h);
+      } else if (bg === 'light') {
+        const grad = ctx.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, '#f8fafc');
+        grad.addColorStop(1, '#e0f2fe');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, '#020617');
+        grad.addColorStop(1, '#0f172a');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // Metronome edge pulse
+      if (beatFlashRef.current > 0.02) {
+        ctx.strokeStyle = `rgba(56, 189, 248, ${beatFlashRef.current * 0.5})`;
+        ctx.lineWidth = 6;
+        ctx.strokeRect(3, 3, w - 6, h - 6);
+        beatFlashRef.current = Math.max(0, beatFlashRef.current - dt * 3.5);
+      }
+
+      // 2. Draw Instrument Surface
+      if (instrumentRef.current === 'piano') {
+        const { keys } = computePianoRects(w, h);
+        // White keys
+        for (const k of keys) {
+          if (k.isBlack) continue;
+          const hitTime = activeHitsRef.current.get(k.id) ?? 0;
+          const activeAmt = Math.max(0, 1 - (now - hitTime) / 360);
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(k.x, k.y, k.w, k.h, [4, 4, 12, 12]);
+          if (activeAmt > 0.02) {
+            ctx.fillStyle = `rgba(56, 189, 248, ${0.42 + activeAmt * 0.5})`;
+            ctx.shadowColor = '#38bdf8';
+            ctx.shadowBlur = 18 * activeAmt;
+          } else {
+            ctx.fillStyle =
+              bg === 'light'
+                ? 'rgba(255, 255, 255, 0.94)'
+                : 'rgba(248, 250, 252, 0.78)';
+          }
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = activeAmt > 0.02 ? '#e0f2fe' : 'rgba(15, 23, 42, 0.25)';
+          ctx.stroke();
+
+          ctx.fillStyle = activeAmt > 0.2 ? '#0f172a' : '#334155';
+          ctx.font = '700 12px ui-sans-serif, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(k.label, k.x + k.w / 2, k.y + k.h - 14);
+          ctx.restore();
+        }
+        // Black keys on top
+        for (const k of keys) {
+          if (!k.isBlack) continue;
+          const hitTime = activeHitsRef.current.get(k.id) ?? 0;
+          const activeAmt = Math.max(0, 1 - (now - hitTime) / 360);
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(k.x, k.y, k.w, k.h, [2, 2, 8, 8]);
+          if (activeAmt > 0.02) {
+            ctx.fillStyle = `rgba(139, 92, 246, ${0.65 + activeAmt * 0.35})`;
+            ctx.shadowColor = '#a855f7';
+            ctx.shadowBlur = 18 * activeAmt;
+          } else {
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+          }
+          ctx.fill();
+          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = activeAmt > 0.02 ? '#f5d0fe' : 'rgba(148, 163, 184, 0.35)';
+          ctx.stroke();
+
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(k.label, k.x + k.w / 2, k.y + k.h - 10);
+          ctx.restore();
+        }
+      } else {
+        const pads = computeDrumRects(w, h);
+        for (const p of pads) {
+          const hitTime = activeHitsRef.current.get(p.id) ?? 0;
+          const activeAmt = Math.max(0, 1 - (now - hitTime) / 320);
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(p.x, p.y, p.w, p.h, 16);
+          ctx.fillStyle =
+            activeAmt > 0.02
+              ? p.color
+              : bg === 'light'
+              ? 'rgba(255, 255, 255, 0.85)'
+              : 'rgba(15, 23, 42, 0.62)';
+          if (activeAmt > 0.02) {
+            ctx.shadowColor = p.color;
+            ctx.shadowBlur = 26 * activeAmt;
+          }
+          ctx.fill();
+          ctx.lineWidth = activeAmt > 0.02 ? 3 : 2;
+          ctx.strokeStyle = activeAmt > 0.02 ? '#ffffff' : p.color;
+          ctx.stroke();
+
+          ctx.fillStyle = activeAmt > 0.25 || bg !== 'light' ? '#ffffff' : '#0f172a';
+          ctx.font = `800 ${Math.max(14, Math.min(22, p.w * 0.14))}px ui-sans-serif, system-ui, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(p.label, p.x + p.w / 2, p.y + p.h / 2 - 8);
+          ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
+          ctx.fillStyle = activeAmt > 0.25 ? 'rgba(255,255,255,0.9)' : 'rgba(148,163,184,0.95)';
+          ctx.fillText(p.sub, p.x + p.w / 2, p.y + p.h / 2 + 14);
+          ctx.restore();
+        }
+      }
+
+      // 3. Process up to 10 fingertips simultaneously
+      const hands = settingsRef.current.enableGestures ? rawHandsRef.current : [];
+      const seenFingerKeys = new Set<string>();
+
+      for (let hi = 0; hi < hands.length; hi++) {
+        const hand = hands[hi];
+        const lms = hand.landmarks;
+        if (!lms || lms.length < 21) continue;
+
+        // Draw skeleton lines
+        if (showSkeletonRef.current) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          for (const [a, b] of HAND_CONNECTIONS) {
+            const pA = lms[a];
+            const pB = lms[b];
+            const ax = (mirrorRef.current ? 1 - pA.x : pA.x) * w;
+            const ay = pA.y * h;
+            const bx = (mirrorRef.current ? 1 - pB.x : pB.x) * w;
+            const by = pB.y * h;
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Check all 5 fingertips on this hand
+        for (const tipIdx of FINGERTIP_INDICES) {
+          const lm = lms[tipIdx];
+          const rawX = (mirrorRef.current ? 1 - lm.x : lm.x) * w;
+          const rawY = lm.y * h;
+          const fKey = `${hand.label}-${tipIdx}`;
+          seenFingerKeys.add(fKey);
+
+          let filter = fingerFiltersRef.current.get(fKey);
+          if (!filter) {
+            filter = new OneEuroFilter2D(1.8, 0.14);
+            fingerFiltersRef.current.set(fKey, filter);
+          }
+          const sm = filter.filter(rawX, rawY, now);
+          const target = hitTestPoint(sm.x, sm.y, w, h);
+          const prevTarget = fingerPrevTargetRef.current.get(fKey) ?? null;
+          const lastHitAt = fingerCooldownRef.current.get(fKey) ?? 0;
+
+          if (target && (target !== prevTarget || now - lastHitAt > 420)) {
+            triggerHit(target, sm.x, sm.y, w, h, 0.85);
+            fingerCooldownRef.current.set(fKey, now);
+          }
+          fingerPrevTargetRef.current.set(fKey, target);
+
+          // Glowing fingertip orb
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sm.x, sm.y, target ? 10 : 7, 0, Math.PI * 2);
+          ctx.fillStyle = target ? '#38bdf8' : hand.label === 'Left' ? '#a78bfa' : '#34d399';
+          ctx.shadowColor = target ? '#38bdf8' : '#ffffff';
+          ctx.shadowBlur = target ? 18 : 8;
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Reset departed fingers
+      for (const k of Array.from(fingerPrevTargetRef.current.keys())) {
+        if (!seenFingerKeys.has(k)) {
+          fingerPrevTargetRef.current.set(k, null);
+        }
+      }
+
+      // 4. Ripples
+      for (let i = ripplesRef.current.length - 1; i >= 0; i--) {
+        const rp = ripplesRef.current[i];
+        rp.r += dt * 210;
+        rp.alpha -= dt * 2.2;
+        if (rp.alpha <= 0 || rp.r >= rp.maxR) {
+          ripplesRef.current.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(56, 189, 248, ${rp.alpha})`;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 5. Floating Note Labels
+      for (let i = particlesRef.current.length - 1; i >= 0; i--) {
+        const pt = particlesRef.current[i];
+        pt.y += pt.vy * 60 * dt;
+        pt.alpha -= dt * 1.15;
+        if (pt.alpha <= 0) {
+          particlesRef.current.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, pt.alpha);
+        ctx.fillStyle = pt.color;
+        ctx.font = `800 ${pt.size}px ui-monospace, monospace`;
+        ctx.textAlign = 'center';
+        ctx.shadowColor = pt.color;
+        ctx.shadowBlur = 10;
+        ctx.fillText(pt.label, pt.x, pt.y);
+        ctx.restore();
+      }
+
+      ctx.restore();
+
+      // Push lightweight telemetry
+      if (now - lastTelemetryPush > 150) {
+        lastTelemetryPush = now;
+        const left = hands.find((x) => x.label === 'Left');
+        const right = hands.find((x) => x.label === 'Right');
+        onTelemetry({
+          handsDetected: hands.length,
+          left: {
+            detected: Boolean(left),
+            label: 'Left',
+            fingerCount: left?.fingerCount ?? 0,
+            pinchDistance: left?.pinchRatio ?? 0,
+            palmX: left?.palmCenter.x ?? 0.5,
+            palmY: left?.palmCenter.y ?? 0.5,
+            gesture: left ? 'open-palm' : 'idle',
+          },
+          right: {
+            detected: Boolean(right),
+            label: 'Right',
+            fingerCount: right?.fingerCount ?? 0,
+            pinchDistance: right?.pinchRatio ?? 0,
+            palmX: right?.palmCenter.x ?? 0.5,
+            palmY: right?.palmCenter.y ?? 0.5,
+            gesture: right ? 'open-palm' : 'idle',
+          },
+          gesture: hands.length > 0 ? 'open-palm' : 'idle',
+          twoHandDistance:
+            left && right
+              ? Math.hypot(
+                  left.palmCenter.x - right.palmCenter.x,
+                  left.palmCenter.y - right.palmCenter.y
+                )
+              : null,
+          fps: currentFps,
+          activeParticles: particlesRef.current.length,
+          paused: false,
+          strokeCount: 0,
+        });
+      }
+    };
+
+    rafId = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [computeDrumRects, computePianoRects, hitTestPoint, onTelemetry, triggerHit, videoRef]);
+
+  return (
+    <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-slate-950 select-none">
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        className="h-full w-full touch-none cursor-pointer"
+      />
+
+      {/* Top status badge */}
+      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-center gap-2 rounded-xl bg-slate-950/75 px-3 py-1.5 text-xs font-semibold text-white border border-white/15 backdrop-blur-xs">
+          <Music className="h-3.5 w-3.5 text-sky-400" />
+          <span>{lastPlayed}</span>
+        </div>
+        {!cameraActive && (
+          <button
+            type="button"
+            onClick={onStartCamera}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 cursor-pointer"
+          >
+            <Camera className="h-3.5 w-3.5" />
+            Start Camera
+          </button>
+        )}
+      </div>
+
+      {/* Bottom control strip */}
+      <div className="absolute bottom-2.5 inset-x-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/15 bg-slate-950/85 px-3 py-2 text-xs text-white backdrop-blur-sm">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Instrument switch */}
+          <div className="inline-flex rounded-lg bg-white/10 p-0.5">
+            <button
+              type="button"
+              onClick={() => setInstrument('piano')}
+              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                instrument === 'piano' ? 'bg-sky-500 text-white' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Air Piano
+            </button>
+            <button
+              type="button"
+              onClick={() => setInstrument('drums')}
+              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                instrument === 'drums' ? 'bg-rose-500 text-white' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Beat Pad
+            </button>
+          </div>
+
+          {instrument === 'piano' && (
+            <>
+              <select
+                value={voice}
+                onChange={(e) => setVoice(e.target.value as PianoVoice)}
+                aria-label="Piano voice"
+                className="rounded-lg border border-white/15 bg-slate-900 px-2 py-1 text-[11px] font-medium text-white"
+              >
+                <option value="piano">Grand Piano</option>
+                <option value="electric">Electric Keys</option>
+                <option value="pluck">Synth Pluck</option>
+                <option value="pad">Warm Pad</option>
+              </select>
+
+              <div className="inline-flex items-center rounded-lg border border-white/15 bg-slate-900">
+                <button
+                  type="button"
+                  onClick={() => setOctave((o) => Math.max(2, o - 1))}
+                  className="px-2 py-1 text-[11px] font-bold hover:bg-white/10 cursor-pointer"
+                >
+                  -
+                </button>
+                <span className="px-1.5 font-mono text-[11px]">C{octave}</span>
+                <button
+                  type="button"
+                  onClick={() => setOctave((o) => Math.min(6, o + 1))}
+                  className="px-2 py-1 text-[11px] font-bold hover:bg-white/10 cursor-pointer"
+                >
+                  +
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Metronome */}
+          <button
+            type="button"
+            onClick={() => setMetronomeOn((prev) => !prev)}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+              metronomeOn ? 'bg-emerald-600 text-white' : 'bg-white/10 text-slate-200 hover:bg-white/20'
+            }`}
+          >
+            {metronomeOn ? <Square className="h-3 w-3 fill-current" /> : <Play className="h-3 w-3" />}
+            {bpm} BPM
+          </button>
+          <input
+            type="range"
+            min={70}
+            max={160}
+            value={bpm}
+            onChange={(e) => setBpm(Number(e.target.value))}
+            aria-label="Metronome BPM"
+            className="hidden sm:block w-16 accent-emerald-400"
+          />
+
+          <div className="inline-flex rounded-lg bg-white/10 p-0.5">
+            {(['ar', 'dark', 'light'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setBgMode(m)}
+                className={`rounded-md px-2 py-1 text-[10px] font-semibold uppercase cursor-pointer ${
+                  bgMode === m ? 'bg-white text-slate-900' : 'text-slate-300'
+                }`}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowSkeleton((s) => !s)}
+            className={`rounded-lg px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+              showSkeleton ? 'bg-cyan-600 text-white' : 'bg-white/10 text-slate-300'
+            }`}
+          >
+            Skel
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMuted((m) => !m)}
+            className="rounded-lg bg-white/10 p-1.5 text-white hover:bg-white/20 cursor-pointer"
+            title={muted ? 'Unmute audio' : 'Mute audio'}
+            aria-label="Toggle mute"
+          >
+            {muted ? <VolumeX className="h-3.5 w-3.5 text-rose-400" /> : <Volume2 className="h-3.5 w-3.5 text-emerald-400" />}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

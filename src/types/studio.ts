@@ -1,7 +1,16 @@
 import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 import type { FingerStates, HandLabel } from './vision';
 
-export type StudioMode = 'airwrite' | 'draw' | 'particles' | 'objects' | 'galaxy' | 'magic';
+export type StudioMode =
+  | 'airwrite'
+  | 'music'
+  | 'slash'
+  | 'trainer'
+  | 'draw'
+  | 'particles'
+  | 'objects'
+  | 'galaxy'
+  | 'magic';
 
 export type ParticleFormation =
   | 'sphere'
@@ -37,6 +46,10 @@ export type StudioGestureType =
   | 'pinch'
   | 'point'
   | 'peace'
+  | 'swipe-left'
+  | 'swipe-right'
+  | 'swipe-up'
+  | 'swipe-down'
   | 'two-hand-expand'
   | 'two-hand-compress';
 

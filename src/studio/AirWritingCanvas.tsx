@@ -4,6 +4,7 @@ import {
   useEffect,
   useImperativeHandle,
   useRef,
+  useState,
   type MutableRefObject,
   type RefObject,
 } from 'react';
@@ -15,10 +16,14 @@ import type {
   StudioHandTelemetry,
   StudioSettings,
 } from '../types/studio';
+import { airOcrService, type AirOcrResult } from './airOcrService';
+import { recognizeAndSnapShape } from './shapeRecognizer';
 import { studioSound } from './soundEffects';
 
-export type AirWriteModeState = 'IDLE' | 'DRAW' | 'ERASE';
+export type AirWriteModeState = 'IDLE' | 'DRAW' | 'ERASE' | 'GRAB' | 'ZOOM';
 export type AirWriteBgMode = 'ar' | 'dark' | 'light';
+export type AirBrushStyle = 'pen' | 'highlighter' | 'calligraphy' | 'laser';
+export type AirManualTool = 'draw' | 'grab' | 'erase';
 
 export interface AirWriteColorOption {
   id: string;
@@ -36,6 +41,22 @@ export const AIR_WRITE_COLORS: AirWriteColorOption[] = [
   { id: 'white', name: 'WHITE', hex: '#ffffff' },
 ];
 
+export interface AirWritingHandle extends StudioActionHandle {
+  recognizeOcr: () => Promise<AirOcrResult>;
+  stampTextOnBoard: (text: string, color?: string) => void;
+  toggleRecording: () => void;
+  addPage: () => void;
+  prevPage: () => void;
+  nextPage: () => void;
+  deletePage: () => void;
+  resetBoardView: () => void;
+}
+
+export interface AirPageInfo {
+  current: number; // 1-indexed
+  total: number;
+}
+
 const HAND_CONNECTIONS: ReadonlyArray<[number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 4],
   [0, 5], [5, 6], [6, 7], [7, 8],
@@ -46,15 +67,27 @@ const HAND_CONNECTIONS: ReadonlyArray<[number, number]> = [
 ];
 
 interface InkPoint {
-  x: number; // normalized 0..1 of canvas width
-  y: number; // normalized 0..1 of canvas height
+  x: number; // normalized board coords 0..1
+  y: number;
+  w?: number; // dynamic width multiplier for calligraphy
 }
 
 interface InkStroke {
+  id: number;
   points: InkPoint[];
   color: string;
   width: number;
   glow: boolean;
+  brush: 'pen' | 'highlighter' | 'calligraphy' | 'text';
+  text?: string;
+  fontSize?: number;
+}
+
+interface LaserDot {
+  x: number;
+  y: number;
+  t: number; // timestamp ms
+  color: string;
 }
 
 interface AirWritingCanvasProps {
@@ -68,12 +101,18 @@ interface AirWritingCanvasProps {
   eraserRadius: number;
   glowEnabled: boolean;
   bgMode: AirWriteBgMode;
-  manualTool: 'draw' | 'erase';
+  brushStyle: AirBrushStyle;
+  shapeSnapEnabled: boolean;
+  manualTool: AirManualTool;
   showSkeleton: boolean;
   onChangeColor: (hex: string) => void;
+  onChangeLineWidth: (w: number) => void;
   onStartCamera: () => void;
   onTelemetry: (telemetry: StudioHandTelemetry) => void;
   onAirModeChange?: (state: AirWriteModeState) => void;
+  onPageInfoChange?: (info: AirPageInfo) => void;
+  onRecordingChange?: (recording: boolean, seconds: number) => void;
+  onZoomChange?: (zoom: number) => void;
 }
 
 function emptyHandSummary(label: 'Left' | 'Right'): StudioHandSummary {
@@ -88,14 +127,10 @@ function emptyHandSummary(label: 'Left' | 'Right'): StudioHandSummary {
   };
 }
 
-/**
- * Reliable, thumb-tolerant posture classification tailored for fast air-writing:
- * - Index only -> DRAW
- * - Index + Middle (Peace / V-sign) -> IDLE + hold to cycle ink color
- * - 4 fingers up (Open palm) -> ERASE with palm-centered eraser ring
- * - Closed fist -> IDLE (pen lifted safely)
- */
-function classifyAirGesture(hand: RawHandData): {
+function classifyAirGesture(
+  hand: RawHandData,
+  pinchActive: boolean
+): {
   mode: AirWriteModeState;
   studioGesture: StudioGestureType;
   isPeace: boolean;
@@ -106,6 +141,9 @@ function classifyAirGesture(hand: RawHandData): {
 
   if (extendedFour >= 4) {
     return { mode: 'ERASE', studioGesture: 'open-palm', isPeace: false };
+  }
+  if (pinchActive && !(index && middle && ring)) {
+    return { mode: 'GRAB', studioGesture: 'pinch', isPeace: false };
   }
   if (index && middle && !ring && !pinky) {
     return { mode: 'IDLE', studioGesture: 'peace', isPeace: true };
@@ -122,27 +160,135 @@ function classifyAirGesture(hand: RawHandData): {
 function cloneStrokes(strokes: InkStroke[]): InkStroke[] {
   return strokes.map((s) => ({
     ...s,
-    points: s.points.map((p) => ({ x: p.x, y: p.y })),
+    points: s.points.map((p) => ({ x: p.x, y: p.y, w: p.w })),
   }));
 }
 
-/**
- * True segment-level whiteboard eraser: removes points inside the circular eraser
- * and splits affected strokes cleanly into surviving sub-strokes.
- */
+function getStrokeBounds(stroke: InkStroke, canvasW: number, canvasH: number) {
+  if (stroke.brush === 'text' && stroke.text && stroke.points[0]) {
+    const px = stroke.points[0].x * canvasW;
+    const py = stroke.points[0].y * canvasH;
+    const fs = stroke.fontSize ?? 36;
+    const estW = Math.max(48, stroke.text.length * fs * 0.58);
+    return {
+      minX: px - estW * 0.5,
+      maxX: px + estW * 0.5,
+      minY: py - fs * 0.7,
+      maxY: py + fs * 0.45,
+    };
+  }
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of stroke.points) {
+    const px = p.x * canvasW;
+    const py = p.y * canvasH;
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  const pad = Math.max(10, stroke.width * 1.4);
+  return { minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad };
+}
+
+function findNearestStrokeIds(
+  strokes: InkStroke[],
+  bxPx: number,
+  byPx: number,
+  canvasW: number,
+  canvasH: number
+): number[] {
+  let hitIdx = -1;
+  let bestDist = 42;
+
+  for (let i = strokes.length - 1; i >= 0; i--) {
+    const s = strokes[i];
+    if (s.brush === 'text' && s.points[0]) {
+      const b = getStrokeBounds(s, canvasW, canvasH);
+      if (bxPx >= b.minX - 10 && bxPx <= b.maxX + 10 && byPx >= b.minY - 10 && byPx <= b.maxY + 10) {
+        hitIdx = i;
+        break;
+      }
+      continue;
+    }
+    for (const p of s.points) {
+      const d = Math.hypot(p.x * canvasW - bxPx, p.y * canvasH - byPx);
+      if (d < bestDist) {
+        bestDist = d;
+        hitIdx = i;
+      }
+    }
+  }
+
+  if (hitIdx < 0) return [];
+
+  // Grab just the tapped text item, or cluster nearby strokes gently if part of a word
+  const seed = strokes[hitIdx];
+  if (seed.brush === 'text') return [seed.id];
+
+  const seedBox = getStrokeBounds(seed, canvasW, canvasH);
+  const cluster = new Set<number>([seed.id]);
+  let expanded = true;
+  let safety = 0;
+
+  // Group strokes whose bounding boxes are very close (within 18px) so a whole drawn word moves easily
+  while (expanded && safety < 5) {
+    expanded = false;
+    safety += 1;
+    for (const s of strokes) {
+      if (cluster.has(s.id) || s.brush === 'text') continue;
+      const b = getStrokeBounds(s, canvasW, canvasH);
+      const pad = 16;
+      const overlaps =
+        b.minX <= seedBox.maxX + pad &&
+        b.maxX >= seedBox.minX - pad &&
+        b.minY <= seedBox.maxY + pad &&
+        b.maxY >= seedBox.minY - pad;
+      if (overlaps) {
+        cluster.add(s.id);
+        seedBox.minX = Math.min(seedBox.minX, b.minX);
+        seedBox.maxX = Math.max(seedBox.maxX, b.maxX);
+        seedBox.minY = Math.min(seedBox.minY, b.minY);
+        seedBox.maxY = Math.max(seedBox.maxY, b.maxY);
+        expanded = true;
+      }
+    }
+  }
+
+  return Array.from(cluster);
+}
+
 function eraseStrokesWithCircle(
   strokes: InkStroke[],
   cxPx: number,
   cyPx: number,
   radiusPx: number,
   canvasW: number,
-  canvasH: number
+  canvasH: number,
+  nextId: () => number
 ): { next: InkStroke[]; erasedAny: boolean } {
   const next: InkStroke[] = [];
   let erasedAny = false;
   const rSq = radiusPx * radiusPx;
 
   for (const stroke of strokes) {
+    if (stroke.brush === 'text' && stroke.points[0]) {
+      const b = getStrokeBounds(stroke, canvasW, canvasH);
+      const hitText =
+        cxPx + radiusPx >= b.minX &&
+        cxPx - radiusPx <= b.maxX &&
+        cyPx + radiusPx >= b.minY &&
+        cyPx - radiusPx <= b.maxY;
+      if (hitText) {
+        erasedAny = true;
+      } else {
+        next.push(stroke);
+      }
+      continue;
+    }
+
     let segment: InkPoint[] = [];
     for (let i = 0; i < stroke.points.length; i++) {
       const p = stroke.points[i];
@@ -155,20 +301,19 @@ function eraseStrokesWithCircle(
       if (hit) {
         erasedAny = true;
         if (segment.length >= 1) {
-          next.push({ ...stroke, points: segment });
+          next.push({ ...stroke, id: nextId(), points: segment });
           segment = [];
         }
       } else {
-        // Also check segment midpoint against previous point so fast wipes don't skip lines
         if (segment.length > 0) {
           const prev = segment[segment.length - 1];
-          const mx = ((prev.x + p.x) * 0.5) * canvasW;
-          const my = ((prev.y + p.y) * 0.5) * canvasH;
+          const mx = (prev.x + p.x) * 0.5 * canvasW;
+          const my = (prev.y + p.y) * 0.5 * canvasH;
           const mdx = mx - cxPx;
           const mdy = my - cyPx;
           if (mdx * mdx + mdy * mdy <= rSq) {
             erasedAny = true;
-            next.push({ ...stroke, points: segment });
+            next.push({ ...stroke, id: nextId(), points: segment });
             segment = [p];
             continue;
           }
@@ -177,7 +322,7 @@ function eraseStrokesWithCircle(
       }
     }
     if (segment.length >= 1) {
-      next.push({ ...stroke, points: segment });
+      next.push({ ...stroke, id: nextId(), points: segment });
     }
   }
 
@@ -197,12 +342,63 @@ function drawSmoothStroke(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
+  if (stroke.brush === 'text' && stroke.text) {
+    const x = pts[0].x * canvasW;
+    const y = pts[0].y * canvasH;
+    const fs = stroke.fontSize ?? 36;
+    ctx.font = `700 ${fs}px system-ui, -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (stroke.glow) {
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 8;
+      ctx.strokeStyle = stroke.color;
+      ctx.strokeText(stroke.text, x, y);
+    }
+    ctx.globalAlpha = 0.98;
+    ctx.fillStyle = stroke.color;
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.55)';
+    ctx.lineWidth = 3;
+    ctx.strokeText(stroke.text, x, y);
+    ctx.fillText(stroke.text, x, y);
+    ctx.restore();
+    return;
+  }
+
+  if (stroke.brush === 'calligraphy' && pts.length >= 2) {
+    // Variable-width dynamic calligraphy segments
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const wMult = p1.w ?? 1;
+      const segW = Math.max(1.5, stroke.width * wMult);
+      if (stroke.glow) {
+        ctx.globalAlpha = 0.25;
+        ctx.strokeStyle = stroke.color;
+        ctx.lineWidth = segW * 2.2;
+        ctx.beginPath();
+        ctx.moveTo(p0.x * canvasW, p0.y * canvasH);
+        ctx.lineTo(p1.x * canvasW, p1.y * canvasH);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 0.96;
+      ctx.strokeStyle = stroke.color;
+      ctx.lineWidth = segW;
+      ctx.beginPath();
+      ctx.moveTo(p0.x * canvasW, p0.y * canvasH);
+      ctx.lineTo(p1.x * canvasW, p1.y * canvasH);
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
   const drawPath = () => {
     ctx.beginPath();
     if (pts.length === 1) {
       const x = pts[0].x * canvasW;
       const y = pts[0].y * canvasH;
-      ctx.arc(x, y, stroke.width * 0.5, 0, Math.PI * 2);
+      ctx.arc(x, y, stroke.width * (stroke.brush === 'highlighter' ? 1.4 : 0.5), 0, Math.PI * 2);
       ctx.fill();
       return;
     }
@@ -215,8 +411,8 @@ function drawSmoothStroke(
     }
 
     for (let i = 1; i < pts.length - 1; i++) {
-      const mx = ((pts[i].x + pts[i + 1].x) * 0.5) * canvasW;
-      const my = ((pts[i].y + pts[i + 1].y) * 0.5) * canvasH;
+      const mx = (pts[i].x + pts[i + 1].x) * 0.5 * canvasW;
+      const my = (pts[i].y + pts[i + 1].y) * 0.5 * canvasH;
       ctx.quadraticCurveTo(pts[i].x * canvasW, pts[i].y * canvasH, mx, my);
     }
     const last = pts[pts.length - 1];
@@ -224,8 +420,18 @@ function drawSmoothStroke(
     ctx.stroke();
   };
 
+  if (stroke.brush === 'highlighter') {
+    ctx.globalAlpha = 0.36;
+    ctx.strokeStyle = stroke.color;
+    ctx.fillStyle = stroke.color;
+    ctx.lineWidth = Math.max(16, stroke.width * 3.4);
+    ctx.lineCap = 'square';
+    drawPath();
+    ctx.restore();
+    return;
+  }
+
   if (stroke.glow) {
-    // Fast dual-pass neon glow (no expensive canvas shadowBlur stutter on 8 GB PCs)
     ctx.globalAlpha = 0.28;
     ctx.strokeStyle = stroke.color;
     ctx.fillStyle = stroke.color;
@@ -236,7 +442,6 @@ function drawSmoothStroke(
     ctx.lineWidth = stroke.width;
     drawPath();
 
-    // Subtle bright inner core for crisp readability on bright webcam backgrounds
     ctx.globalAlpha = 0.35;
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = Math.max(1.5, stroke.width * 0.32);
@@ -252,7 +457,7 @@ function drawSmoothStroke(
   ctx.restore();
 }
 
-export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasProps>(
+export const AirWritingCanvas = forwardRef<AirWritingHandle, AirWritingCanvasProps>(
   function AirWritingCanvas(
     {
       videoRef,
@@ -265,19 +470,28 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
       eraserRadius,
       glowEnabled,
       bgMode,
+      brushStyle,
+      shapeSnapEnabled,
       manualTool,
       showSkeleton,
       onChangeColor,
+      onChangeLineWidth,
       onStartCamera,
       onTelemetry,
       onAirModeChange,
+      onPageInfoChange,
+      onRecordingChange,
+      onZoomChange,
     },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const [shapeToast, setShapeToast] = useState<string | null>(null);
+    const toastTimerRef = useRef<number | null>(null);
+    const [leftSizeHud, setLeftSizeHud] = useState<number | null>(null);
 
-    // Keep latest props in refs so the 60fps render loop never restarts
+    // Keep latest props in refs so the 60fps loop never restarts
     const settingsRef = useRef(settings);
     settingsRef.current = settings;
     const mirrorRef = useRef(mirrorCamera);
@@ -292,41 +506,130 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
     glowRef.current = glowEnabled;
     const bgModeRef = useRef(bgMode);
     bgModeRef.current = bgMode;
+    const brushRef = useRef(brushStyle);
+    brushRef.current = brushStyle;
+    const shapeSnapRef = useRef(shapeSnapEnabled);
+    shapeSnapRef.current = shapeSnapEnabled;
     const manualToolRef = useRef(manualTool);
     manualToolRef.current = manualTool;
     const showSkeletonRef = useRef(showSkeleton);
     showSkeletonRef.current = showSkeleton;
     const onColorRef = useRef(onChangeColor);
     onColorRef.current = onChangeColor;
+    const onLineWidthRef = useRef(onChangeLineWidth);
+    onLineWidthRef.current = onChangeLineWidth;
     const onTelemetryRef = useRef(onTelemetry);
     onTelemetryRef.current = onTelemetry;
     const onAirModeRef = useRef(onAirModeChange);
     onAirModeRef.current = onAirModeChange;
+    const onPageInfoRef = useRef(onPageInfoChange);
+    onPageInfoRef.current = onPageInfoChange;
+    const onRecChangeRef = useRef(onRecordingChange);
+    onRecChangeRef.current = onRecordingChange;
+    const onZoomRef = useRef(onZoomChange);
+    onZoomRef.current = onZoomChange;
 
-    // Persistent stroke & undo buffers
-    const strokesRef = useRef<InkStroke[]>([]);
-    const undoStackRef = useRef<InkStroke[][]>([]);
+    // Multi-page stroke buffers + per-page undo stacks
+    const pagesRef = useRef<InkStroke[][]>([[]]);
+    const undoStacksRef = useRef<InkStroke[][][]>([[]]);
+    const pageIndexRef = useRef(0);
     const activeStrokeRef = useRef<InkStroke | null>(null);
+    const laserTrailRef = useRef<LaserDot[]>([]);
+    const strokeIdCounterRef = useRef(1);
     const pausedRef = useRef(false);
     const exportSignalRef = useRef(0);
 
+    // Board pan/zoom transform (Two-Hand Power Mode!)
+    const transformRef = useRef({ zoom: 1, panX: 0, panY: 0 });
+    const dimsRef = useRef({ w: 800, h: 520 });
+
+    // Recording state
+    const recorderRef = useRef<MediaRecorder | null>(null);
+    const recordChunksRef = useRef<Blob[]>([]);
+    const recordTimerRef = useRef<number | null>(null);
+    const recordStartRef = useRef<number>(0);
+
+    const nextStrokeId = () => {
+      const id = strokeIdCounterRef.current;
+      strokeIdCounterRef.current += 1;
+      return id;
+    };
+
+    const getCurrentStrokes = () => pagesRef.current[pageIndexRef.current];
+    const setCurrentStrokes = (next: InkStroke[]) => {
+      pagesRef.current[pageIndexRef.current] = next;
+    };
+
     const pushUndoSnapshot = () => {
-      const snap = cloneStrokes(strokesRef.current);
-      undoStackRef.current.push(snap);
-      if (undoStackRef.current.length > 24) {
-        undoStackRef.current.shift();
+      const stack = undoStacksRef.current[pageIndexRef.current];
+      stack.push(cloneStrokes(getCurrentStrokes()));
+      if (stack.length > 24) stack.shift();
+    };
+
+    const notifyPageInfo = () => {
+      onPageInfoRef.current?.({
+        current: pageIndexRef.current + 1,
+        total: pagesRef.current.length,
+      });
+    };
+
+    const showToast = (msg: string) => {
+      setShapeToast(msg);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => setShapeToast(null), 1500);
+    };
+
+    const finalizeActiveStroke = () => {
+      const active = activeStrokeRef.current;
+      if (!active) return;
+      activeStrokeRef.current = null;
+
+      // Auto Shape Snap when enabled (pen & calligraphy only)
+      if (
+        shapeSnapRef.current &&
+        (active.brush === 'pen' || active.brush === 'calligraphy') &&
+        active.points.length >= 8
+      ) {
+        const aspect = dimsRef.current.w / Math.max(1, dimsRef.current.h);
+        const snapped = recognizeAndSnapShape(active.points, aspect);
+        if (snapped) {
+          active.points = snapped.points.map((p) => ({ x: p.x, y: p.y, w: 1 }));
+          active.brush = 'pen';
+          showToast(`Snapped: ${snapped.label}`);
+          studioSound.playCreate(settingsRef.current.enableSound);
+        }
       }
+
+      getCurrentStrokes().push(active);
+    };
+
+    const stopRecordingInternal = () => {
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      const rec = recorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        rec.stop();
+      }
+      recorderRef.current = null;
+      onRecChangeRef.current?.(false, 0);
     };
 
     useImperativeHandle(ref, () => ({
       resetCamera: () => {
-        // Not used in 2D AR canvas
+        transformRef.current = { zoom: 1, panX: 0, panY: 0 };
+        onZoomRef.current?.(1);
+      },
+      resetBoardView: () => {
+        transformRef.current = { zoom: 1, panX: 0, panY: 0 };
+        onZoomRef.current?.(1);
+        showToast('View reset (1.0x)');
       },
       resetSelectedObject: () => {
-        // Not used in 2D AR canvas
+        // Unused in 2D canvas
       },
       triggerBurst: () => {
-        // Cycle ink color as a quick action in Air Writing
         const idx = AIR_WRITE_COLORS.findIndex(
           (c) => c.hex.toLowerCase() === colorRef.current.toLowerCase()
         );
@@ -344,27 +647,150 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
           studioSound.playToggle(settingsRef.current.enableSound, false);
           return;
         }
-        const prev = undoStackRef.current.pop();
+        const stack = undoStacksRef.current[pageIndexRef.current];
+        const prev = stack.pop();
         if (prev) {
-          strokesRef.current = prev;
-        } else if (strokesRef.current.length > 0) {
-          strokesRef.current = strokesRef.current.slice(0, -1);
+          setCurrentStrokes(prev);
+        } else {
+          const cur = getCurrentStrokes();
+          if (cur.length > 0) setCurrentStrokes(cur.slice(0, -1));
         }
         studioSound.playToggle(settingsRef.current.enableSound, false);
       },
       clearDrawing: () => {
-        if (strokesRef.current.length > 0 || activeStrokeRef.current) {
+        if (getCurrentStrokes().length > 0 || activeStrokeRef.current) {
           pushUndoSnapshot();
         }
         activeStrokeRef.current = null;
-        strokesRef.current = [];
+        setCurrentStrokes([]);
+        laserTrailRef.current = [];
         studioSound.playToggle(settingsRef.current.enableSound, false);
       },
       saveDrawingSnapshot: () => {
         exportSignalRef.current += 1;
         studioSound.playSelect(settingsRef.current.enableSound);
       },
+      recognizeOcr: async () => {
+        const cur = getCurrentStrokes();
+        const combined = activeStrokeRef.current ? [...cur, activeStrokeRef.current] : cur;
+        return airOcrService.recognize(combined, dimsRef.current.w, dimsRef.current.h);
+      },
+      stampTextOnBoard: (text: string, color?: string) => {
+        const clean = text.trim();
+        if (!clean) return;
+        pushUndoSnapshot();
+        getCurrentStrokes().push({
+          id: nextStrokeId(),
+          points: [{ x: 0.5, y: 0.84 }],
+          color: color || colorRef.current,
+          width: 4,
+          glow: glowRef.current,
+          brush: 'text',
+          text: clean,
+          fontSize: Math.max(26, Math.min(48, Math.round(dimsRef.current.w * 0.052))),
+        });
+        showToast('Text placed on board');
+        studioSound.playCreate(settingsRef.current.enableSound);
+      },
+      toggleRecording: () => {
+        if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+          stopRecordingInternal();
+          showToast('Video saved!');
+          return;
+        }
+        const canvas = canvasRef.current;
+        if (!canvas || typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
+          showToast('Video recording unsupported in this browser');
+          return;
+        }
+        try {
+          const stream = canvas.captureStream(30);
+          const mimeCandidates = [
+            'video/webm;codecs=vp9',
+            'video/webm;codecs=vp8',
+            'video/webm',
+          ];
+          const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+          const rec = mimeType
+            ? new MediaRecorder(stream, { mimeType })
+            : new MediaRecorder(stream);
+
+          recordChunksRef.current = [];
+          rec.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) recordChunksRef.current.push(ev.data);
+          };
+          rec.onstop = () => {
+            const blob = new Blob(recordChunksRef.current, { type: mimeType || 'video/webm' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `kinetix-air-writing-${Date.now()}.webm`;
+            a.click();
+            window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+          };
+
+          rec.start(250);
+          recorderRef.current = rec;
+          recordStartRef.current = performance.now();
+          onRecChangeRef.current?.(true, 0);
+          recordTimerRef.current = window.setInterval(() => {
+            const secs = Math.floor((performance.now() - recordStartRef.current) / 1000);
+            onRecChangeRef.current?.(true, secs);
+          }, 500);
+          showToast('Recording started');
+          studioSound.playSelect(settingsRef.current.enableSound);
+        } catch {
+          showToast('Could not start video recording');
+        }
+      },
+      addPage: () => {
+        finalizeActiveStroke();
+        pagesRef.current.push([]);
+        undoStacksRef.current.push([]);
+        pageIndexRef.current = pagesRef.current.length - 1;
+        transformRef.current = { zoom: 1, panX: 0, panY: 0 };
+        onZoomRef.current?.(1);
+        notifyPageInfo();
+        showToast(`Page ${pageIndexRef.current + 1}`);
+        studioSound.playCreate(settingsRef.current.enableSound);
+      },
+      prevPage: () => {
+        if (pageIndexRef.current <= 0) return;
+        finalizeActiveStroke();
+        pageIndexRef.current -= 1;
+        transformRef.current = { zoom: 1, panX: 0, panY: 0 };
+        onZoomRef.current?.(1);
+        notifyPageInfo();
+      },
+      nextPage: () => {
+        if (pageIndexRef.current >= pagesRef.current.length - 1) return;
+        finalizeActiveStroke();
+        pageIndexRef.current += 1;
+        transformRef.current = { zoom: 1, panX: 0, panY: 0 };
+        onZoomRef.current?.(1);
+        notifyPageInfo();
+      },
+      deletePage: () => {
+        if (pagesRef.current.length <= 1) {
+          if (getCurrentStrokes().length > 0) pushUndoSnapshot();
+          setCurrentStrokes([]);
+          return;
+        }
+        activeStrokeRef.current = null;
+        pagesRef.current.splice(pageIndexRef.current, 1);
+        undoStacksRef.current.splice(pageIndexRef.current, 1);
+        pageIndexRef.current = Math.max(0, Math.min(pageIndexRef.current, pagesRef.current.length - 1));
+        notifyPageInfo();
+        showToast(`Page ${pageIndexRef.current + 1}/${pagesRef.current.length}`);
+      },
     }));
+
+    useEffect(() => {
+      return () => {
+        stopRecordingInternal();
+        if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      };
+    }, []);
 
     useEffect(() => {
       const container = containerRef.current;
@@ -380,16 +806,26 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
       const resize = () => {
         cssW = Math.max(320, container.clientWidth);
         cssH = Math.max(260, container.clientHeight);
+        dimsRef.current = { w: cssW, h: cssH };
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       };
       resize();
+      notifyPageInfo();
 
       const ro = new ResizeObserver(resize);
       ro.observe(container);
 
-      // Smoothing & state machine memory
+      const screenToBoard = (nx: number, ny: number) => {
+        const { zoom, panX, panY } = transformRef.current;
+        return {
+          x: (nx - 0.5 - panX) / zoom + 0.5,
+          y: (ny - 0.5 - panY) / zoom + 0.5,
+        };
+      };
+
+      // Hand tracking smoothing & state machine
       let smoothTipX = 0.5;
       let smoothTipY = 0.5;
       let smoothPalmX = 0.5;
@@ -401,10 +837,25 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
       let peaceHoldMs = 0;
       let peaceTriggeredThisHold = false;
       let primaryHandLabel: 'Left' | 'Right' | null = null;
+      let pinchState: Record<'Left' | 'Right', boolean> = { Left: false, Right: false };
       let eraseUndoPushed = false;
       let lastDrawSeenMs = 0;
+      let lastCalligPointMs = 0;
       let lastAirModePushed: AirWriteModeState = 'IDLE';
       let lastExportHandled = 0;
+      let lastZoomPushMs = 0;
+
+      // Single-hand grab / move cluster state
+      let grabbedIds: number[] = [];
+      let grabLastBoardX = 0.5;
+      let grabLastBoardY = 0.5;
+      let grabUndoPushed = false;
+
+      // Two-hand zoom/pan memory
+      let prevTwoDist: number | null = null;
+      let prevTwoMidX: number | null = null;
+      let prevTwoMidY: number | null = null;
+      let lastLeftSizeSent = -1;
 
       // Mouse / touch fallback state
       let pointerDown = false;
@@ -420,6 +871,34 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         };
       };
 
+      const startGrabAt = (bx: number, by: number) => {
+        grabbedIds = findNearestStrokeIds(getCurrentStrokes(), bx * cssW, by * cssH, cssW, cssH);
+        grabLastBoardX = bx;
+        grabLastBoardY = by;
+        grabUndoPushed = false;
+      };
+
+      const dragGrabTo = (bx: number, by: number) => {
+        if (grabbedIds.length === 0) return;
+        const dx = bx - grabLastBoardX;
+        const dy = by - grabLastBoardY;
+        if (Math.hypot(dx, dy) < 0.0008) return;
+        if (!grabUndoPushed) {
+          pushUndoSnapshot();
+          grabUndoPushed = true;
+        }
+        const idSet = new Set(grabbedIds);
+        for (const s of getCurrentStrokes()) {
+          if (!idSet.has(s.id)) continue;
+          for (const p of s.points) {
+            p.x += dx;
+            p.y += dy;
+          }
+        }
+        grabLastBoardX = bx;
+        grabLastBoardY = by;
+      };
+
       const onPointerDown = (e: PointerEvent) => {
         if (e.button !== 0) return;
         pointerDown = true;
@@ -427,31 +906,47 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         const p = toNorm(e);
         pointerX = p.x;
         pointerY = p.y;
+        const b = screenToBoard(p.x, p.y);
         eraseUndoPushed = false;
 
-        if (manualToolRef.current === 'draw') {
-          pushUndoSnapshot();
-          activeStrokeRef.current = {
-            points: [{ x: p.x, y: p.y }],
-            color: colorRef.current,
-            width: lineWidthRef.current,
-            glow: glowRef.current,
-          };
-        } else {
+        if (manualToolRef.current === 'grab') {
+          startGrabAt(b.x, b.y);
+          return;
+        }
+
+        if (manualToolRef.current === 'erase') {
           const res = eraseStrokesWithCircle(
-            strokesRef.current,
-            p.x * cssW,
-            p.y * cssH,
-            eraserRadiusRef.current,
+            getCurrentStrokes(),
+            b.x * cssW,
+            b.y * cssH,
+            eraserRadiusRef.current / transformRef.current.zoom,
             cssW,
-            cssH
+            cssH,
+            nextStrokeId
           );
           if (res.erasedAny) {
             pushUndoSnapshot();
             eraseUndoPushed = true;
-            strokesRef.current = res.next;
+            setCurrentStrokes(res.next);
           }
+          return;
         }
+
+        // Draw tool
+        if (brushRef.current === 'laser') {
+          laserTrailRef.current.push({ x: p.x, y: p.y, t: performance.now(), color: colorRef.current });
+          return;
+        }
+        pushUndoSnapshot();
+        lastCalligPointMs = performance.now();
+        activeStrokeRef.current = {
+          id: nextStrokeId(),
+          points: [{ x: b.x, y: b.y, w: 1 }],
+          color: colorRef.current,
+          width: lineWidthRef.current,
+          glow: glowRef.current,
+          brush: brushRef.current,
+        };
       };
 
       const onPointerMove = (e: PointerEvent) => {
@@ -459,42 +954,63 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         pointerX = p.x;
         pointerY = p.y;
         pointerInside = true;
-        if (!pointerDown) return;
 
-        if (manualToolRef.current === 'draw') {
-          const active = activeStrokeRef.current;
-          if (!active) return;
-          const last = active.points[active.points.length - 1];
-          const distPx = Math.hypot((p.x - last.x) * cssW, (p.y - last.y) * cssH);
-          if (distPx >= 2.2) {
-            active.points.push({ x: p.x, y: p.y });
-          }
-        } else {
+        if (!pointerDown && brushRef.current === 'laser' && manualToolRef.current === 'draw') {
+          return;
+        }
+        if (!pointerDown) return;
+        const b = screenToBoard(p.x, p.y);
+
+        if (manualToolRef.current === 'grab') {
+          dragGrabTo(b.x, b.y);
+          return;
+        }
+
+        if (manualToolRef.current === 'erase') {
           const res = eraseStrokesWithCircle(
-            strokesRef.current,
-            p.x * cssW,
-            p.y * cssH,
-            eraserRadiusRef.current,
+            getCurrentStrokes(),
+            b.x * cssW,
+            b.y * cssH,
+            eraserRadiusRef.current / transformRef.current.zoom,
             cssW,
-            cssH
+            cssH,
+            nextStrokeId
           );
           if (res.erasedAny) {
             if (!eraseUndoPushed) {
               pushUndoSnapshot();
               eraseUndoPushed = true;
             }
-            strokesRef.current = res.next;
+            setCurrentStrokes(res.next);
           }
+          return;
+        }
+
+        if (brushRef.current === 'laser') {
+          laserTrailRef.current.push({ x: p.x, y: p.y, t: performance.now(), color: colorRef.current });
+          return;
+        }
+
+        const active = activeStrokeRef.current;
+        if (!active) return;
+        const last = active.points[active.points.length - 1];
+        const distPx = Math.hypot((b.x - last.x) * cssW, (b.y - last.y) * cssH);
+        if (distPx >= 2.2) {
+          const now = performance.now();
+          const dtMs = Math.max(8, now - lastCalligPointMs);
+          lastCalligPointMs = now;
+          const speed = distPx / dtMs; // px/ms
+          const wMult = Math.max(0.45, Math.min(1.9, 1.55 - speed * 0.8));
+          active.points.push({ x: b.x, y: b.y, w: wMult });
         }
       };
 
       const finishPointerStroke = () => {
         if (!pointerDown) return;
         pointerDown = false;
-        if (activeStrokeRef.current) {
-          strokesRef.current.push(activeStrokeRef.current);
-          activeStrokeRef.current = null;
-        }
+        finalizeActiveStroke();
+        grabbedIds = [];
+        grabUndoPushed = false;
         eraseUndoPushed = false;
       };
 
@@ -520,7 +1036,6 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         const lms = hand.landmarks;
         if (!lms || lms.length < 21) return;
 
-        // Compute object-cover transform so skeleton lines match mirrored video pixel-for-pixel
         const video = videoRef.current;
         const hasVideo = video && video.readyState >= 2 && video.videoWidth > 0 && bgModeRef.current === 'ar';
         const vw = hasVideo ? video.videoWidth : cssW;
@@ -549,7 +1064,6 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         }
         ctx.stroke();
 
-        // Crisp red landmark dots matching the iconic AR air-writing look
         for (let i = 0; i < 21; i++) {
           const p = pt(i);
           const isIndexTip = i === 8;
@@ -557,6 +1071,8 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
           ctx.fillStyle =
             isIndexTip && activeMode === 'DRAW'
               ? colorRef.current
+              : isIndexTip && activeMode === 'GRAB'
+              ? '#f59e0b'
               : isIndexTip
               ? '#38bdf8'
               : '#ef4444';
@@ -591,7 +1107,7 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         const videoReady = Boolean(video && video.readyState >= 2 && video.videoWidth > 0);
         const bg = bgModeRef.current;
 
-        // 1. Background layer (Live AR Webcam / Dark Board / Light Whiteboard)
+        // 1. Background layer
         if (bg === 'ar' && videoReady && video) {
           const vw = video.videoWidth;
           const vh = video.videoHeight;
@@ -610,14 +1126,11 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
             ctx.drawImage(video, offX, offY, renW, renH);
           }
           ctx.restore();
-
-          // Subtle contrast veil so bright neon ink pops sharply even near windows
           ctx.fillStyle = 'rgba(2, 6, 23, 0.14)';
           ctx.fillRect(0, 0, cssW, cssH);
         } else if (bg === 'light') {
           ctx.fillStyle = '#f8fafc';
           ctx.fillRect(0, 0, cssW, cssH);
-          // Subtle studio grid
           ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
           ctx.lineWidth = 1;
           for (let x = 0; x < cssW; x += 36) {
@@ -651,7 +1164,6 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
           }
         }
 
-        // Helper to map normalized webcam coords into canvas-space matching object-cover
         const mapVideoPoint = (nx: number, ny: number) => {
           const xNorm = mirror ? 1 - nx : nx;
           if (bg === 'ar' && videoReady && video) {
@@ -670,7 +1182,7 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
           return { x: xNorm, y: ny };
         };
 
-        // 2. Process real MediaPipe hand landmarks
+        // 2. Process 1-hand & 2-hand MediaPipe landmarks
         const hands = cfg.enableGestures && !pausedRef.current ? rawHandsRef.current : [];
         const leftSummary = emptyHandSummary('Left');
         const rightSummary = emptyHandSummary('Right');
@@ -678,7 +1190,11 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         let rightRaw: RawHandData | null = null;
 
         for (const h of hands) {
-          const classified = classifyAirGesture(h);
+          const prevP = pinchState[h.label];
+          const pActive = prevP ? h.pinchRatio < 0.5 : h.pinchRatio < 0.36;
+          pinchState[h.label] = pActive;
+
+          const classified = classifyAirGesture(h, pActive);
           const sum: StudioHandSummary = {
             detected: true,
             label: h.label,
@@ -696,31 +1212,129 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
             rightRaw = h;
           }
         }
+        if (!leftRaw) pinchState.Left = false;
+        if (!rightRaw) pinchState.Right = false;
 
         let currentGesture: StudioGestureType = 'idle';
         let handModeState: AirWriteModeState = pointerDown
           ? manualToolRef.current === 'draw'
             ? 'DRAW'
+            : manualToolRef.current === 'grab'
+            ? 'GRAB'
             : 'ERASE'
           : 'IDLE';
         let isPeaceHeld = false;
+        let twoHandSpan: number | null = null;
+        let activeLeftSizeVal: number | null = null;
 
-        if (hands.length > 0) {
-          // Sticky primary hand selection
-          let primary: RawHandData;
-          if (primaryHandLabel === 'Right' && rightRaw) {
-            primary = rightRaw;
-          } else if (primaryHandLabel === 'Left' && leftRaw) {
-            primary = leftRaw;
+        if (hands.length === 2 && leftRaw && rightRaw) {
+          // --- TWO-HAND POWER MODE ---
+          const lPt = mapVideoPoint(leftRaw.palmCenter.x, leftRaw.palmCenter.y);
+          const rTip = mapVideoPoint(rightRaw.indexTip.x, rightRaw.indexTip.y);
+          const rPalm = mapVideoPoint(rightRaw.palmCenter.x, rightRaw.palmCenter.y);
+
+          const rClass = classifyAirGesture(rightRaw, pinchState.Right);
+
+          if (rClass.mode === 'DRAW') {
+            // Sub-mode A: Right hand writes while Left hand height controls Brush Size!
+            prevTwoDist = null;
+            prevTwoMidX = null;
+            prevTwoMidY = null;
+            const targetW = Math.round(Math.max(2, Math.min(20, (1 - lPt.y) * 20)));
+            activeLeftSizeVal = targetW;
+            if (Math.abs(targetW - lastLeftSizeSent) >= 1) {
+              lastLeftSizeSent = targetW;
+              onLineWidthRef.current(targetW);
+            }
+
+            if (!hasTip) {
+              smoothTipX = rTip.x;
+              smoothTipY = rTip.y;
+              hasTip = true;
+            } else {
+              const alpha = 1 - Math.exp(-20 * dt);
+              smoothTipX += (rTip.x - smoothTipX) * alpha;
+              smoothTipY += (rTip.y - smoothTipY) * alpha;
+            }
+            handModeState = 'DRAW';
+            currentGesture = 'point';
+            lastDrawSeenMs = nowMs;
+
+            if (brushRef.current === 'laser') {
+              laserTrailRef.current.push({ x: smoothTipX, y: smoothTipY, t: nowMs, color: colorRef.current });
+            } else if (!pointerDown) {
+              const b = screenToBoard(smoothTipX, smoothTipY);
+              const active = activeStrokeRef.current;
+              if (!active) {
+                pushUndoSnapshot();
+                lastCalligPointMs = nowMs;
+                activeStrokeRef.current = {
+                  id: nextStrokeId(),
+                  points: [{ x: b.x, y: b.y, w: 1 }],
+                  color: colorRef.current,
+                  width: lineWidthRef.current,
+                  glow: glowRef.current,
+                  brush: brushRef.current,
+                };
+              } else {
+                const last = active.points[active.points.length - 1];
+                const distPx = Math.hypot((b.x - last.x) * cssW, (b.y - last.y) * cssH);
+                if (distPx >= 2.2) {
+                  const dtMs = Math.max(8, nowMs - lastCalligPointMs);
+                  lastCalligPointMs = nowMs;
+                  const speed = distPx / dtMs;
+                  const wMult = Math.max(0.45, Math.min(1.9, 1.55 - speed * 0.8));
+                  active.points.push({ x: b.x, y: b.y, w: wMult });
+                }
+              }
+            }
           } else {
-            primary = rightRaw ?? leftRaw ?? hands[0];
-            primaryHandLabel = primary.label;
-          }
+            // Sub-mode B: Both hands zoom & pan the whole whiteboard!
+            finalizeActiveStroke();
+            grabbedIds = [];
+            grabUndoPushed = false;
+            handModeState = 'ZOOM';
+            const dist = Math.hypot(rPalm.x - lPt.x, rPalm.y - lPt.y);
+            const midX = (lPt.x + rPalm.x) * 0.5;
+            const midY = (lPt.y + rPalm.y) * 0.5;
+            twoHandSpan = dist;
 
+            if (prevTwoDist !== null && prevTwoMidX !== null && prevTwoMidY !== null) {
+              const dScale = dist - prevTwoDist;
+              if (Math.abs(dScale) > 0.002) {
+                transformRef.current.zoom = Math.max(
+                  0.6,
+                  Math.min(2.6, transformRef.current.zoom * (1 + dScale * 2.1))
+                );
+                currentGesture = dScale > 0 ? 'two-hand-expand' : 'two-hand-compress';
+                if (nowMs - lastZoomPushMs > 120) {
+                  lastZoomPushMs = nowMs;
+                  onZoomRef.current?.(Number(transformRef.current.zoom.toFixed(2)));
+                }
+              }
+              transformRef.current.panX = Math.max(
+                -0.65,
+                Math.min(0.65, transformRef.current.panX + (midX - prevTwoMidX))
+              );
+              transformRef.current.panY = Math.max(
+                -0.65,
+                Math.min(0.65, transformRef.current.panY + (midY - prevTwoMidY))
+              );
+            }
+            prevTwoDist = dist;
+            prevTwoMidX = midX;
+            prevTwoMidY = midY;
+          }
+        } else if (hands.length === 1) {
+          prevTwoDist = null;
+          prevTwoMidX = null;
+          prevTwoMidY = null;
+
+          const primary = hands[0];
+          primaryHandLabel = primary.label;
           const rawTip = mapVideoPoint(primary.indexTip.x, primary.indexTip.y);
           const rawPalm = mapVideoPoint(primary.palmCenter.x, primary.palmCenter.y);
 
-          // Velocity-adaptive smoothing: steady when writing fine curves, zero lag on quick sweeps
           const baseRate = 6 + (1 - cfg.gestureSmoothing) * 26;
           if (!hasTip) {
             smoothTipX = rawTip.x;
@@ -738,24 +1352,24 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
             smoothPalmY += (rawPalm.y - smoothPalmY) * palmAlpha;
           }
 
-          const classified = classifyAirGesture(primary);
+          const classified = classifyAirGesture(primary, pinchState[primary.label]);
           currentGesture = classified.studioGesture;
           isPeaceHeld = classified.isPeace;
 
-          // Debounce mode transitions (2 frames avoids accidental single-frame splits)
-          if (hands.length >= 2) {
-            stableMode = 'IDLE';
-            pendingMode = 'IDLE';
-            pendingModeFrames = 0;
-            peaceHoldMs = 0;
-            peaceTriggeredThisHold = false;
-          } else if (classified.mode === stableMode) {
+          if (classified.mode === stableMode) {
             pendingMode = classified.mode;
             pendingModeFrames = 0;
           } else if (classified.mode === pendingMode) {
             pendingModeFrames += 1;
-            const needFrames = classified.mode === 'DRAW' ? 2 : 3;
+            const needFrames = classified.mode === 'DRAW' || classified.mode === 'GRAB' ? 2 : 3;
             if (pendingModeFrames >= needFrames) {
+              if (stableMode === 'DRAW' && classified.mode !== 'DRAW' && !pointerDown) {
+                finalizeActiveStroke();
+              }
+              if (stableMode === 'GRAB' && classified.mode !== 'GRAB' && !pointerDown) {
+                grabbedIds = [];
+                grabUndoPushed = false;
+              }
               stableMode = classified.mode;
               pendingModeFrames = 0;
               eraseUndoPushed = false;
@@ -767,8 +1381,8 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
 
           handModeState = stableMode;
 
-          // Hold Peace (2 fingers) for 550ms -> cycle ink color cleanly!
-          if (isPeaceHeld && hands.length === 1) {
+          // Hold Peace (2 fingers) 550ms -> cycle ink color
+          if (isPeaceHeld) {
             peaceHoldMs += dt * 1000;
             if (peaceHoldMs >= 550 && !peaceTriggeredThisHold) {
               peaceTriggeredThisHold = true;
@@ -777,6 +1391,7 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
               );
               const next = AIR_WRITE_COLORS[(idx + 1) % AIR_WRITE_COLORS.length];
               onColorRef.current(next.hex);
+              showToast(`Color: ${next.name}`);
               studioSound.playSelect(cfg.enableSound);
             }
           } else {
@@ -784,124 +1399,241 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
             peaceTriggeredThisHold = false;
           }
 
-          // Execute hand DRAW or ERASE
-          if (handModeState === 'DRAW' && hands.length === 1) {
+          const boardTip = screenToBoard(smoothTipX, smoothTipY);
+          const boardPalm = screenToBoard(smoothPalmX, smoothPalmY);
+
+          if (handModeState === 'DRAW') {
             lastDrawSeenMs = nowMs;
-            const active = activeStrokeRef.current;
-            if (!active) {
-              if (!pointerDown) {
+            if (brushRef.current === 'laser') {
+              laserTrailRef.current.push({ x: smoothTipX, y: smoothTipY, t: nowMs, color: colorRef.current });
+            } else if (!pointerDown) {
+              const active = activeStrokeRef.current;
+              if (!active) {
                 pushUndoSnapshot();
+                lastCalligPointMs = nowMs;
                 activeStrokeRef.current = {
-                  points: [{ x: smoothTipX, y: smoothTipY }],
+                  id: nextStrokeId(),
+                  points: [{ x: boardTip.x, y: boardTip.y, w: 1 }],
                   color: colorRef.current,
                   width: lineWidthRef.current,
                   glow: glowRef.current,
+                  brush: brushRef.current,
                 };
-              }
-            } else if (!pointerDown) {
-              const last = active.points[active.points.length - 1];
-              const distPx = Math.hypot((smoothTipX - last.x) * cssW, (smoothTipY - last.y) * cssH);
-              if (distPx >= 2.2) {
-                active.points.push({ x: smoothTipX, y: smoothTipY });
+              } else {
+                const last = active.points[active.points.length - 1];
+                const distPx = Math.hypot((boardTip.x - last.x) * cssW, (boardTip.y - last.y) * cssH);
+                if (distPx >= 2.2) {
+                  const dtMs = Math.max(8, nowMs - lastCalligPointMs);
+                  lastCalligPointMs = nowMs;
+                  const speed = distPx / dtMs;
+                  const wMult = Math.max(0.45, Math.min(1.9, 1.55 - speed * 0.8));
+                  active.points.push({ x: boardTip.x, y: boardTip.y, w: wMult });
+                }
               }
             }
-          } else if (handModeState === 'ERASE' && hands.length === 1) {
-            if (!pointerDown && activeStrokeRef.current) {
-              strokesRef.current.push(activeStrokeRef.current);
-              activeStrokeRef.current = null;
+          } else if (handModeState === 'GRAB') {
+            if (!pointerDown) {
+              if (grabbedIds.length === 0) {
+                startGrabAt(boardTip.x, boardTip.y);
+              } else {
+                dragGrabTo(boardTip.x, boardTip.y);
+              }
             }
+          } else if (handModeState === 'ERASE') {
+            if (!pointerDown) finalizeActiveStroke();
             const res = eraseStrokesWithCircle(
-              strokesRef.current,
-              smoothPalmX * cssW,
-              smoothPalmY * cssH,
-              eraserRadiusRef.current,
+              getCurrentStrokes(),
+              boardPalm.x * cssW,
+              boardPalm.y * cssH,
+              eraserRadiusRef.current / transformRef.current.zoom,
               cssW,
-              cssH
+              cssH,
+              nextStrokeId
             );
             if (res.erasedAny) {
               if (!eraseUndoPushed) {
                 pushUndoSnapshot();
                 eraseUndoPushed = true;
               }
-              strokesRef.current = res.next;
+              setCurrentStrokes(res.next);
             }
           } else {
             if (!pointerDown && activeStrokeRef.current && nowMs - lastDrawSeenMs > 90) {
-              strokesRef.current.push(activeStrokeRef.current);
-              activeStrokeRef.current = null;
+              finalizeActiveStroke();
             }
           }
         } else {
           hasTip = false;
           primaryHandLabel = null;
+          prevTwoDist = null;
+          prevTwoMidX = null;
+          prevTwoMidY = null;
           stableMode = 'IDLE';
           pendingMode = 'IDLE';
           pendingModeFrames = 0;
           peaceHoldMs = 0;
           peaceTriggeredThisHold = false;
-          if (!pointerDown && activeStrokeRef.current && nowMs - lastDrawSeenMs > 120) {
-            strokesRef.current.push(activeStrokeRef.current);
-            activeStrokeRef.current = null;
+          if (!pointerDown) {
+            grabbedIds = [];
+            grabUndoPushed = false;
+            if (activeStrokeRef.current && nowMs - lastDrawSeenMs > 120) {
+              finalizeActiveStroke();
+            }
           }
         }
 
-        // 3. Render ink strokes
-        for (const stroke of strokesRef.current) {
+        void primaryHandLabel;
+
+        // 3. Render persistent ink strokes inside pan/zoom board transform
+        const { zoom, panX, panY } = transformRef.current;
+        ctx.save();
+        ctx.translate(cssW * (0.5 + panX), cssH * (0.5 + panY));
+        ctx.scale(zoom, zoom);
+        ctx.translate(-cssW * 0.5, -cssH * 0.5);
+
+        const currentStrokes = getCurrentStrokes();
+        for (const stroke of currentStrokes) {
           drawSmoothStroke(ctx, stroke, cssW, cssH);
         }
         if (activeStrokeRef.current) {
           drawSmoothStroke(ctx, activeStrokeRef.current, cssW, cssH);
         }
 
-        // 4. Render hand skeleton overlay on top of ink (just like the AR demo video)
+        // Highlight grabbed cluster bounding box when pinching/dragging
+        if (grabbedIds.length > 0) {
+          const idSet = new Set(grabbedIds);
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (const s of currentStrokes) {
+            if (!idSet.has(s.id)) continue;
+            const b = getStrokeBounds(s, cssW, cssH);
+            if (b.minX < minX) minX = b.minX;
+            if (b.maxX > maxX) maxX = b.maxX;
+            if (b.minY < minY) minY = b.minY;
+            if (b.maxY > maxY) maxY = b.maxY;
+          }
+          if (Number.isFinite(minX)) {
+            ctx.save();
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2 / zoom;
+            ctx.setLineDash([6 / zoom, 4 / zoom]);
+            ctx.strokeRect(minX - 4, minY - 4, maxX - minX + 8, maxY - minY + 8);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+
+        // 4. Render fading Laser Pointer trail (screen space)
+        const LASER_LIFE = 1350;
+        if (laserTrailRef.current.length > 0) {
+          laserTrailRef.current = laserTrailRef.current.filter((d) => nowMs - d.t < LASER_LIFE);
+          const dots = laserTrailRef.current;
+          ctx.save();
+          ctx.lineCap = 'round';
+          for (let i = 1; i < dots.length; i++) {
+            const d0 = dots[i - 1];
+            const d1 = dots[i];
+            const alpha = Math.max(0, 1 - (nowMs - d1.t) / LASER_LIFE);
+            if (Math.hypot(d1.x - d0.x, d1.y - d0.y) > 0.14) continue;
+            ctx.globalAlpha = alpha * 0.45;
+            ctx.strokeStyle = d1.color;
+            ctx.lineWidth = 12 * alpha + 2;
+            ctx.beginPath();
+            ctx.moveTo(d0.x * cssW, d0.y * cssH);
+            ctx.lineTo(d1.x * cssW, d1.y * cssH);
+            ctx.stroke();
+
+            ctx.globalAlpha = alpha * 0.95;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 4 * alpha + 0.5;
+            ctx.stroke();
+          }
+          const head = dots[dots.length - 1];
+          if (head && nowMs - head.t < 240) {
+            ctx.globalAlpha = 0.95;
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(head.x * cssW, head.y * cssH, 5.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = head.color;
+            ctx.lineWidth = 3;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // 5. Hand skeleton overlay
         if (showSkeletonRef.current && hands.length > 0) {
           for (const h of hands) {
             drawHandSkeleton(h, mirror, handModeState);
           }
         }
 
-        // 5. Render live cursor / eraser ring / Peace color-cycle ring
+        // 6. Live cursor / eraser ring / grab indicator / peace color-cycle arc
         if (hands.length === 1) {
           if (handModeState === 'ERASE') {
-            const ex = smoothPalmX * cssW;
-            const ey = smoothPalmY * cssH;
-            const er = eraserRadiusRef.current;
             ctx.save();
             ctx.beginPath();
-            ctx.arc(ex, ey, er, 0, Math.PI * 2);
+            ctx.arc(smoothPalmX * cssW, smoothPalmY * cssH, eraserRadiusRef.current, 0, Math.PI * 2);
             ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
             ctx.fill();
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
             ctx.lineWidth = 2.5;
             ctx.stroke();
             ctx.restore();
-          } else if (handModeState === 'DRAW') {
-            const dx = smoothTipX * cssW;
-            const dy = smoothTipY * cssH;
+          } else if (handModeState === 'GRAB') {
             ctx.save();
             ctx.beginPath();
-            ctx.arc(dx, dy, Math.max(7, lineWidthRef.current * 0.9), 0, Math.PI * 2);
+            ctx.arc(smoothTipX * cssW, smoothTipY * cssH, 16, 0, Math.PI * 2);
+            ctx.fillStyle = grabbedIds.length > 0 ? 'rgba(245, 158, 11, 0.22)' : 'rgba(56, 189, 248, 0.15)';
+            ctx.fill();
+            ctx.strokeStyle = grabbedIds.length > 0 ? '#f59e0b' : '#38bdf8';
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+            ctx.restore();
+          } else if (handModeState === 'DRAW') {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(smoothTipX * cssW, smoothTipY * cssH, Math.max(7, lineWidthRef.current * 0.9), 0, Math.PI * 2);
             ctx.strokeStyle = '#ffffff';
             ctx.lineWidth = 2;
             ctx.stroke();
             ctx.beginPath();
-            ctx.arc(dx, dy, Math.max(4, lineWidthRef.current * 0.52), 0, Math.PI * 2);
+            ctx.arc(smoothTipX * cssW, smoothTipY * cssH, Math.max(4, lineWidthRef.current * 0.52), 0, Math.PI * 2);
             ctx.fillStyle = colorRef.current;
             ctx.fill();
             ctx.restore();
           } else if (isPeaceHeld) {
-            const px = smoothTipX * cssW;
-            const py = smoothTipY * cssH;
             const progress = Math.min(1, peaceHoldMs / 550);
             ctx.save();
             ctx.beginPath();
-            ctx.arc(px, py, 20, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+            ctx.arc(
+              smoothTipX * cssW,
+              smoothTipY * cssH,
+              20,
+              -Math.PI / 2,
+              -Math.PI / 2 + progress * Math.PI * 2
+            );
             ctx.strokeStyle = peaceTriggeredThisHold ? '#22c55e' : '#facc15';
             ctx.lineWidth = 3.5;
             ctx.lineCap = 'round';
             ctx.stroke();
             ctx.restore();
           }
+        } else if (hands.length === 2 && handModeState === 'ZOOM' && leftRaw && rightRaw) {
+          const lp = mapVideoPoint(leftRaw.palmCenter.x, leftRaw.palmCenter.y);
+          const rp = mapVideoPoint(rightRaw.palmCenter.x, rightRaw.palmCenter.y);
+          ctx.save();
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          ctx.moveTo(lp.x * cssW, lp.y * cssH);
+          ctx.lineTo(rp.x * cssW, rp.y * cssH);
+          ctx.stroke();
+          ctx.restore();
         } else if (pointerInside) {
           const px = pointerX * cssW;
           const py = pointerY * cssH;
@@ -912,6 +1644,14 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
             ctx.strokeStyle = bg === 'light' ? 'rgba(15, 23, 42, 0.65)' : 'rgba(255, 255, 255, 0.85)';
             ctx.lineWidth = 2;
             ctx.setLineDash([6, 4]);
+            ctx.stroke();
+            ctx.restore();
+          } else if (manualToolRef.current === 'grab') {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(px, py, 12, 0, Math.PI * 2);
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 2;
             ctx.stroke();
             ctx.restore();
           } else {
@@ -927,13 +1667,13 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
           }
         }
 
-        // 6. Export snapshot (PNG) if requested
+        // 7. Export PNG snapshot
         if (exportSignalRef.current !== lastExportHandled) {
           lastExportHandled = exportSignalRef.current;
           try {
             const dataUrl = canvas.toDataURL('image/png');
             const link = document.createElement('a');
-            link.download = `kinetix-air-writing-${Date.now()}.png`;
+            link.download = `kinetix-air-writing-p${pageIndexRef.current + 1}-${Date.now()}.png`;
             link.href = dataUrl;
             link.click();
           } catch {
@@ -941,7 +1681,7 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
           }
         }
 
-        // 7. Throttled HUD & telemetry sync
+        // 8. Throttled UI telemetry
         if (handModeState !== lastAirModePushed) {
           lastAirModePushed = handModeState;
           onAirModeRef.current?.(handModeState);
@@ -949,16 +1689,17 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
 
         if (nowMs - lastTelemetryPushMs >= 140) {
           lastTelemetryPushMs = nowMs;
+          setLeftSizeHud(activeLeftSizeVal);
           onTelemetryRef.current({
             handsDetected: hands.length,
             left: leftSummary,
             right: rightSummary,
             gesture: currentGesture,
-            twoHandDistance: null,
+            twoHandDistance: twoHandSpan,
             fps: measuredFps,
             activeParticles: 0,
             paused: pausedRef.current,
-            strokeCount: strokesRef.current.length + (activeStrokeRef.current ? 1 : 0),
+            strokeCount: getCurrentStrokes().length + (activeStrokeRef.current ? 1 : 0),
           });
         }
 
@@ -998,12 +1739,16 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
         <canvas
           ref={canvasRef}
           className={`block h-full w-full touch-none ${
-            manualTool === 'erase' ? 'cursor-none' : 'cursor-crosshair'
+            manualTool === 'erase'
+              ? 'cursor-none'
+              : manualTool === 'grab'
+              ? 'cursor-grab active:cursor-grabbing'
+              : 'cursor-crosshair'
           }`}
-          aria-label="Live AR Air Writing Canvas"
+          aria-label="Advanced AR Air Writing Canvas"
         />
 
-        {/* Crisp top status chips mirroring the Air Writing HUD */}
+        {/* Crisp top HUD chips */}
         <div className="pointer-events-none absolute left-3 right-3 top-3 flex flex-wrap items-center justify-between gap-2">
           <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
             <button
@@ -1024,23 +1769,35 @@ export const AirWritingCanvas = forwardRef<StudioActionHandle, AirWritingCanvasP
             <span className="rounded-lg border border-white/20 bg-slate-950/80 px-2.5 py-1 font-mono text-[11px] font-semibold text-slate-100">
               ERASER: {eraserRadius}
             </span>
+            {leftSizeHud !== null && (
+              <span className="rounded-lg border border-cyan-400/50 bg-cyan-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-cyan-200">
+                L-HAND SIZE: {leftSizeHud}
+              </span>
+            )}
           </div>
 
-          <span className="rounded-lg border border-white/15 bg-slate-950/75 px-2.5 py-1 text-[11px] font-medium text-sky-100">
-            1 Finger: Draw · 2 Fingers: Pause &amp; Color · Palm: Erase
+          <span className="hidden md:inline rounded-lg border border-white/15 bg-slate-950/75 px-2.5 py-1 text-[11px] font-medium text-sky-100">
+            1 Finger: Draw · Pinch: Move · 2 Fingers: Color · Palm: Erase · 2 Hands: Zoom/Size
           </span>
         </div>
 
-        {/* Helpful start-camera CTA when camera isn't running yet */}
+        {/* Ephemeral snap / action toast */}
+        {shapeToast && (
+          <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-xl border border-emerald-400/40 bg-slate-950/90 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 shadow-lg">
+            {shapeToast}
+          </div>
+        )}
+
+        {/* Start camera prompt if camera off & in AR mode */}
         {!cameraActive && bgMode === 'ar' && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
             <div className="pointer-events-auto flex flex-col items-center rounded-2xl border border-white/20 bg-slate-950/85 px-6 py-5 text-center text-white shadow-xl">
               <Camera className="h-8 w-8 text-cyan-400" />
               <p className="mt-2.5 font-display text-base font-semibold">
-                Live AR Air Writing Ready
+                Advanced AR Air Writing Ready
               </p>
               <p className="mt-1 max-w-xs text-xs text-slate-300">
-                Start your camera to write in the air with your index finger, switch colors with a Peace sign, and erase with your open palm.
+                Write with 1 finger, grab words with Pinch, erase with Palm, zoom with 2 hands — plus OCR, Math Solver, Auto-Shapes, Pages &amp; Video Recording.
               </p>
               <button
                 type="button"

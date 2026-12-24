@@ -5,15 +5,21 @@ import {
   CameraOff,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  CircleDot,
   Copy,
   Download,
   Eraser,
+  FileText,
   Hand,
+  Highlighter,
   Loader2,
   Maximize2,
   Minimize2,
   MonitorUp,
+  Move,
   Orbit,
   Pause,
   PenTool,
@@ -22,14 +28,18 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Shapes,
   SlidersHorizontal,
   Sparkles,
+  Square,
   SwitchCamera,
   Trash2,
+  Type,
   Undo2,
   Volume2,
   VolumeX,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   useCallback,
@@ -43,9 +53,14 @@ import {
 import {
   AIR_WRITE_COLORS,
   AirWritingCanvas,
+  type AirBrushStyle,
+  type AirManualTool,
+  type AirPageInfo,
   type AirWriteBgMode,
   type AirWriteModeState,
+  type AirWritingHandle,
 } from '../studio/AirWritingCanvas';
+import type { AirOcrResult } from '../studio/airOcrService';
 import { StudioCanvas } from '../studio/StudioCanvas';
 import { studioSound } from '../studio/soundEffects';
 import type {
@@ -195,10 +210,11 @@ const MODE_GESTURE_GUIDE: Record<
   Array<{ match: StudioGestureType[]; pose: string; action: string }>
 > = {
   airwrite: [
-    { match: ['point'], pose: '1 Finger (Index)', action: 'Draw smooth neon ink' },
-    { match: ['peace'], pose: '2 Fingers (V-Sign)', action: 'Lift pen · Hold to color' },
-    { match: ['open-palm'], pose: 'Open Palm (4+ fingers)', action: 'Erase ink under ring' },
-    { match: ['fist'], pose: 'Closed Fist', action: 'Idle (pen lifted)' },
+    { match: ['point'], pose: '1 Finger (Index)', action: 'Write / Draw ink' },
+    { match: ['pinch'], pose: 'Pinch (Thumb+Index)', action: 'Grab & move word' },
+    { match: ['peace'], pose: '2 Fingers (V-Sign)', action: 'Pause · Hold to color' },
+    { match: ['open-palm'], pose: 'Open Palm (4+)', action: 'Erase ink under ring' },
+    { match: ['two-hand-expand', 'two-hand-compress'], pose: 'Two Hands', action: 'Zoom/pan or L-size' },
   ],
   draw: [
     { match: ['pinch'], pose: 'Pinch (Thumb + Index)', action: 'Draw smooth 3D tube' },
@@ -233,7 +249,7 @@ const MODE_GESTURE_GUIDE: Record<
 
 function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): string {
   if (telemetry.handsDetected === 0) {
-    if (mode === 'airwrite') return '1 finger: write · 2 fingers (V): lift pen & change color · Open palm: erase';
+    if (mode === 'airwrite') return '1 finger: write · Pinch: grab · 2 fingers: color · Palm: erase · 2 hands: zoom';
     if (mode === 'draw') return 'Pinch hand (or drag mouse) to draw in 3D · Two hands rotate · Switch to Orbit to spin';
     if (mode === 'particles') return 'Move hand: interact · Pinch: attract · Fist: gather · Open palm: expand';
     if (mode === 'objects') return 'Point: select · Pinch: grab & move · Move hand: rotate · Two hands: zoom';
@@ -241,7 +257,7 @@ function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): st
     return 'Wave fingertips: trails & ribbons · Pinch or click: burst & energy wave';
   }
   if (telemetry.handsDetected === 2) {
-    if (mode === 'airwrite') return 'Two hands shown — Stroke paused cleanly';
+    if (mode === 'airwrite') return 'Two hands — Spread to zoom/pan, or write with Right + size with Left';
     return mode === 'draw'
       ? 'Two hands active — Move left/right to rotate drawing, apart/together to zoom'
       : 'Two hands active — Move apart/together to zoom or scale';
@@ -249,10 +265,11 @@ function getLiveActionHint(mode: StudioMode, telemetry: StudioHandTelemetry): st
   switch (mode) {
     case 'airwrite':
       if (telemetry.gesture === 'point') return '1 Finger — Writing smooth ink';
+      if (telemetry.gesture === 'pinch') return 'Pinch — Grabbing & moving writing';
       if (telemetry.gesture === 'peace') return '2 Fingers (V) — Hold briefly to switch color';
       if (telemetry.gesture === 'open-palm') return 'Open Palm — Wipe to erase writing';
       if (telemetry.gesture === 'fist') return 'Fist — Pen lifted (Idle)';
-      return 'Show 1 finger to draw, 2 fingers for color, palm to erase';
+      return 'Show 1 finger to draw, pinch to move, palm to erase';
     case 'draw':
       if (telemetry.gesture === 'pinch') return 'Pinch held — Drawing smooth 3D stroke';
       if (telemetry.gesture === 'open-palm') return 'Open palm — Pen lifted';
@@ -361,15 +378,27 @@ export function GestureStudioView({
   const [drawGlow, setDrawGlow] = useState<boolean>(true);
   const [drawMirror, setDrawMirror] = useState<boolean>(false);
   const [drawTool, setDrawTool] = useState<'draw' | 'orbit'>('draw');
-  // Live AR Air Writing controls
+  // Live AR Air Writing Pro controls
   const [airColor, setAirColor] = useState<string>(AIR_WRITE_COLORS[0].hex);
   const [airLineWidth, setAirLineWidth] = useState<number>(5);
   const [airEraserRadius, setAirEraserRadius] = useState<number>(60);
   const [airGlow, setAirGlow] = useState<boolean>(true);
   const [airBgMode, setAirBgMode] = useState<AirWriteBgMode>('ar');
-  const [airManualTool, setAirManualTool] = useState<'draw' | 'erase'>('draw');
+  const [airBrushStyle, setAirBrushStyle] = useState<AirBrushStyle>('pen');
+  const [airShapeSnap, setAirShapeSnap] = useState<boolean>(true);
+  const [airManualTool, setAirManualTool] = useState<AirManualTool>('draw');
   const [airShowSkeleton, setAirShowSkeleton] = useState<boolean>(true);
   const [airModeState, setAirModeState] = useState<AirWriteModeState>('IDLE');
+  const [airPageInfo, setAirPageInfo] = useState<AirPageInfo>({ current: 1, total: 1 });
+  const [airZoom, setAirZoom] = useState<number>(1);
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recSeconds, setRecSeconds] = useState<number>(0);
+
+  // OCR & Air Math Solver UI state
+  const [ocrBusy, setOcrBusy] = useState<boolean>(false);
+  const [ocrResult, setOcrResult] = useState<AirOcrResult | null>(null);
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const [ocrCopied, setOcrCopied] = useState<boolean>(false);
 
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(() => loadStudioSettings());
   const [telemetry, setTelemetry] = useState<StudioHandTelemetry>(EMPTY_TELEMETRY);
@@ -383,6 +412,7 @@ export function GestureStudioView({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const webcamVideoRef = useRef<HTMLVideoElement | null>(null);
   const studioRef = useRef<StudioActionHandle | null>(null);
+  const airRef = useRef<AirWritingHandle | null>(null);
   const objectCounterRef = useRef(3);
 
   const handleWebcamVideoRef = useCallback(
@@ -487,19 +517,20 @@ export function GestureStudioView({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       const key = e.key.toLowerCase();
+      const activeHandle = mode === 'airwrite' ? airRef.current : studioRef.current;
       if (key === 'h') {
         setDockOpen((prev) => !prev);
       } else if (key === 'r' && mode !== 'airwrite') {
         studioRef.current?.resetCamera();
       } else if (key === 'z' && (e.ctrlKey || e.metaKey) && (mode === 'draw' || mode === 'airwrite')) {
         e.preventDefault();
-        studioRef.current?.undoDrawStroke();
+        activeHandle?.undoDrawStroke();
       } else if (key === 'c' && mode === 'airwrite' && !e.ctrlKey && !e.metaKey) {
-        studioRef.current?.clearDrawing();
+        airRef.current?.clearDrawing();
       } else if (e.code === 'Space') {
         e.preventDefault();
         if (mode === 'particles' || mode === 'magic' || mode === 'airwrite') {
-          studioRef.current?.triggerBurst();
+          activeHandle?.triggerBurst();
         } else if (mode !== 'draw') {
           studioRef.current?.togglePause();
         }
@@ -508,6 +539,50 @@ export function GestureStudioView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mode]);
+
+  const handleRunOcr = useCallback(async () => {
+    const handle = airRef.current;
+    if (!handle || ocrBusy) return;
+    setOcrBusy(true);
+    setOcrError(null);
+    try {
+      const res = await handle.recognizeOcr();
+      if (!res.text && !res.math) {
+        setOcrResult(null);
+        setOcrError('No readable handwriting detected yet. Write clearly and try again.');
+      } else {
+        setOcrResult(res);
+        studioSound.playCreate(studioSettings.enableSound);
+      }
+    } catch {
+      setOcrError('Could not load local OCR engine. Check internet once to cache it.');
+    } finally {
+      setOcrBusy(false);
+    }
+  }, [ocrBusy, studioSettings.enableSound]);
+
+  const handleSpeakOcr = useCallback((res: AirOcrResult) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const spoken = res.math ? `${res.math.expression} equals ${res.math.formatted}` : res.text;
+      const u = new SpeechSynthesisUtterance(spoken);
+      u.lang = 'en-US';
+      window.speechSynthesis.speak(u);
+    } catch {
+      // Ignore speech synthesis failures
+    }
+  }, []);
+
+  const handleCopyOcr = useCallback(async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setOcrCopied(true);
+      window.setTimeout(() => setOcrCopied(false), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  }, []);
 
   const handleRefreshCameras = async () => {
     setRefreshing(true);
@@ -597,6 +672,10 @@ export function GestureStudioView({
                         ? 'bg-sky-600'
                         : airModeState === 'ERASE'
                         ? 'bg-rose-600'
+                        : airModeState === 'GRAB'
+                        ? 'bg-amber-500'
+                        : airModeState === 'ZOOM'
+                        ? 'bg-violet-600'
                         : 'bg-slate-800'
                     }`}
                   >
@@ -640,14 +719,102 @@ export function GestureStudioView({
                     </span>
                   </>
                 )}
+                {mode === 'airwrite' && Math.abs(airZoom - 1) > 0.04 && (
+                  <span className="rounded bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 border border-violet-200">
+                    {airZoom.toFixed(1)}x
+                  </span>
+                )}
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {mode === 'airwrite' && (
+                  <>
+                    {/* Multi-page stepper */}
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50">
+                      <button
+                        type="button"
+                        onClick={() => airRef.current?.prevPage()}
+                        disabled={airPageInfo.current <= 1}
+                        className="p-1.5 text-slate-600 hover:text-sky-700 disabled:opacity-35 cursor-pointer"
+                        title="Previous page"
+                        aria-label="Previous page"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="px-1 font-mono text-[11px] font-semibold text-slate-800 tabular-nums">
+                        {airPageInfo.current}/{airPageInfo.total}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => airRef.current?.nextPage()}
+                        disabled={airPageInfo.current >= airPageInfo.total}
+                        className="p-1.5 text-slate-600 hover:text-sky-700 disabled:opacity-35 cursor-pointer"
+                        title="Next page"
+                        aria-label="Next page"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => airRef.current?.addPage()}
+                        className="border-l border-slate-200 p-1.5 text-sky-600 hover:bg-sky-50 cursor-pointer"
+                        title="Add new page"
+                        aria-label="Add new page"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {/* OCR + Air Math Solver */}
+                    <button
+                      type="button"
+                      onClick={() => void handleRunOcr()}
+                      disabled={ocrBusy || telemetry.strokeCount === 0}
+                      className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-45 cursor-pointer"
+                      title="Read handwritten text & solve math equations offline"
+                    >
+                      {ocrBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5" />
+                      )}
+                      <span className="hidden sm:inline">{ocrBusy ? 'Reading...' : 'OCR / Math'}</span>
+                    </button>
+
+                    {/* Real WebM Video Recording */}
+                    <button
+                      type="button"
+                      onClick={() => airRef.current?.toggleRecording()}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                        isRecording
+                          ? 'bg-rose-600 text-white'
+                          : 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                      }`}
+                      title={isRecording ? 'Stop recording & download video' : 'Record Air Writing video (.webm)'}
+                    >
+                      {isRecording ? (
+                        <Square className="h-3 w-3 fill-current" />
+                      ) : (
+                        <CircleDot className="h-3.5 w-3.5" />
+                      )}
+                      <span className="font-mono text-[11px] tabular-nums">
+                        {isRecording
+                          ? `REC ${String(Math.floor(recSeconds / 60)).padStart(2, '0')}:${String(
+                              recSeconds % 60
+                            ).padStart(2, '0')}`
+                          : 'Rec'}
+                      </span>
+                    </button>
+                  </>
+                )}
+
                 {(mode === 'draw' || mode === 'airwrite') && (
                   <>
                     <button
                       type="button"
-                      onClick={() => studioRef.current?.undoDrawStroke()}
+                      onClick={() =>
+                        (mode === 'airwrite' ? airRef.current : studioRef.current)?.undoDrawStroke()
+                      }
                       disabled={telemetry.strokeCount === 0}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 disabled:opacity-45 cursor-pointer"
                       title="Undo last stroke (Ctrl+Z)"
@@ -658,23 +825,24 @@ export function GestureStudioView({
                     {mode === 'airwrite' && (
                       <button
                         type="button"
-                        onClick={() => studioRef.current?.clearDrawing()}
+                        onClick={() => airRef.current?.clearDrawing()}
                         disabled={telemetry.strokeCount === 0}
                         className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-45 cursor-pointer"
                         title="Clear board (C)"
                       >
                         <Eraser className="h-3.5 w-3.5" />
-                        <span className="hidden sm:inline">Clear</span>
                       </button>
                     )}
                     <button
                       type="button"
-                      onClick={() => studioRef.current?.saveDrawingSnapshot()}
+                      onClick={() =>
+                        (mode === 'airwrite' ? airRef.current : studioRef.current)?.saveDrawingSnapshot()
+                      }
                       className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
                       title={mode === 'airwrite' ? 'Save Air Writing as PNG' : 'Save 3D drawing as PNG'}
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">Save</span>
+                      <span className="hidden sm:inline">PNG</span>
                     </button>
                   </>
                 )}
@@ -693,12 +861,13 @@ export function GestureStudioView({
 
                 <button
                   type="button"
-                  onClick={() => studioRef.current?.togglePause()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
-                  title="Pause / Resume animation"
+                  onClick={() =>
+                    (mode === 'airwrite' ? airRef.current : studioRef.current)?.togglePause()
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
+                  title="Pause / Resume"
                 >
                   {telemetry.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-                  <span className="hidden sm:inline">{telemetry.paused ? 'Resume' : 'Pause'}</span>
                 </button>
 
                 {mode !== 'airwrite' && (
@@ -753,7 +922,7 @@ export function GestureStudioView({
             <div className={`relative flex-1 ${isFullscreen ? 'h-full' : 'min-h-[460px]'}`}>
               {mode === 'airwrite' ? (
                 <AirWritingCanvas
-                  ref={studioRef}
+                  ref={airRef}
                   videoRef={webcamVideoRef}
                   rawHandsRef={rawHandsRef}
                   settings={studioSettings}
@@ -764,12 +933,21 @@ export function GestureStudioView({
                   eraserRadius={airEraserRadius}
                   glowEnabled={airGlow}
                   bgMode={airBgMode}
+                  brushStyle={airBrushStyle}
+                  shapeSnapEnabled={airShapeSnap}
                   manualTool={airManualTool}
                   showSkeleton={airShowSkeleton}
                   onChangeColor={setAirColor}
+                  onChangeLineWidth={setAirLineWidth}
                   onStartCamera={onStartCamera}
                   onTelemetry={setTelemetry}
                   onAirModeChange={setAirModeState}
+                  onPageInfoChange={setAirPageInfo}
+                  onRecordingChange={(rec, secs) => {
+                    setIsRecording(rec);
+                    setRecSeconds(secs);
+                  }}
+                  onZoomChange={setAirZoom}
                 />
               ) : (
                 <>
@@ -823,38 +1001,145 @@ export function GestureStudioView({
               )}
             </div>
 
+            {/* OCR & Air Math Result Strip */}
+            {mode === 'airwrite' && (ocrResult || ocrError) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-200 bg-emerald-50/90 px-4 py-2 text-xs">
+                {ocrError ? (
+                  <span className="font-medium text-rose-700">{ocrError}</span>
+                ) : ocrResult ? (
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-700 border border-emerald-200">
+                      OCR · {ocrResult.confidence}%
+                    </span>
+                    <span className="font-display text-sm font-semibold text-slate-900">
+                      {ocrResult.text || '(Math detected)'}
+                    </span>
+                    {ocrResult.math && (
+                      <span className="rounded-lg bg-emerald-600 px-2.5 py-0.5 font-mono text-xs font-bold text-white">
+                        {ocrResult.math.expression} = {ocrResult.math.formatted}
+                      </span>
+                    )}
+                  </div>
+                ) : null}
+
+                <div className="flex items-center gap-1.5">
+                  {ocrResult && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyOcr(
+                            ocrResult.math
+                              ? `${ocrResult.math.expression} = ${ocrResult.math.formatted}`
+                              : ocrResult.text
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-sky-400 cursor-pointer"
+                      >
+                        {ocrCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                        {ocrCopied ? 'Copied' : 'Copy'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSpeakOcr(ocrResult)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-sky-400 cursor-pointer"
+                      >
+                        <Volume2 className="h-3 w-3" />
+                        Speak
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const label = ocrResult.math
+                            ? `= ${ocrResult.math.formatted}`
+                            : ocrResult.text;
+                          airRef.current?.stampTextOnBoard(label, ocrResult.math ? '#22c55e' : airColor);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 cursor-pointer"
+                      >
+                        <Type className="h-3 w-3" />
+                        Place on Board
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOcrResult(null);
+                      setOcrError(null);
+                    }}
+                    className="rounded-md p-1 text-slate-500 hover:bg-white hover:text-slate-900 cursor-pointer"
+                    aria-label="Close OCR result"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Collapsible Bottom Mode Control Dock (below canvas so 3D view stays clear) */}
             {dockOpen && (
               <div className="border-t border-slate-200 bg-slate-50/95 px-4 py-3">
                 {mode === 'airwrite' && (
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      {/* Mouse Draw vs Erase tool toggle */}
-                      <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setAirManualTool('draw')}
-                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                            airManualTool === 'draw'
-                              ? 'bg-sky-600 text-white'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          <PenTool className="h-3 w-3" />
-                          Draw
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAirManualTool('erase')}
-                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                            airManualTool === 'erase'
-                              ? 'bg-rose-600 text-white'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          <Eraser className="h-3 w-3" />
-                          Erase
-                        </button>
+                  <div className="space-y-2.5">
+                    {/* Row 1: Manual Tools, Brush Styles, Colors */}
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {/* Tool Toggle: Draw / Grab / Erase */}
+                        <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                          {(
+                            [
+                              ['draw', 'Draw', PenTool, 'bg-sky-600 text-white'],
+                              ['grab', 'Move', Move, 'bg-amber-500 text-white'],
+                              ['erase', 'Erase', Eraser, 'bg-rose-600 text-white'],
+                            ] as const
+                          ).map(([id, label, Icon, activeCls]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => setAirManualTool(id)}
+                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                                airManualTool === id
+                                  ? activeCls
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              <Icon className="h-3 w-3" />
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* Brush Style Selector */}
+                        <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                          {(
+                            [
+                              ['pen', 'Pen', PenTool],
+                              ['highlighter', 'Highlight', Highlighter],
+                              ['calligraphy', 'Calligraphy', Wand2],
+                              ['laser', 'Laser', Sparkles],
+                            ] as const
+                          ).map(([id, label, Icon]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => {
+                                setAirBrushStyle(id);
+                                setAirManualTool('draw');
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+                                airBrushStyle === id
+                                  ? id === 'laser'
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-slate-900 text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              <Icon className="h-3 w-3" />
+                              <span className="hidden sm:inline">{label}</span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
 
                       {/* Ink Color Swatches */}
@@ -875,90 +1160,118 @@ export function GestureStudioView({
                           />
                         ))}
                       </div>
-
-                      {/* Line Width */}
-                      <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
-                        Line
-                        <input
-                          type="range"
-                          min={2}
-                          max={18}
-                          step={1}
-                          value={airLineWidth}
-                          onChange={(e) => setAirLineWidth(Number(e.target.value))}
-                          className="w-16 accent-sky-600"
-                        />
-                        <span className="font-mono text-[11px] text-slate-800 w-4 tabular-nums">
-                          {airLineWidth}
-                        </span>
-                      </label>
-
-                      {/* Eraser Size */}
-                      <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
-                        Eraser
-                        <input
-                          type="range"
-                          min={30}
-                          max={120}
-                          step={5}
-                          value={airEraserRadius}
-                          onChange={(e) => setAirEraserRadius(Number(e.target.value))}
-                          className="w-16 accent-rose-600"
-                        />
-                        <span className="font-mono text-[11px] text-slate-800 w-7 tabular-nums">
-                          {airEraserRadius}
-                        </span>
-                      </label>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {/* Background mode: Live AR / Dark / Light */}
-                      <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
-                        {(
-                          [
-                            ['ar', 'Live AR'],
-                            ['dark', 'Dark'],
-                            ['light', 'Light'],
-                          ] as const
-                        ).map(([id, label]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() => setAirBgMode(id)}
-                            className={`rounded-md px-2 py-1 text-[11px] font-semibold cursor-pointer ${
-                              airBgMode === id
-                                ? 'bg-slate-900 text-white'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
+                    {/* Row 2: Sliders, Board Mode, Smart Toggles */}
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-slate-200/70">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                          Line
+                          <input
+                            type="range"
+                            min={2}
+                            max={20}
+                            step={1}
+                            value={airLineWidth}
+                            onChange={(e) => setAirLineWidth(Number(e.target.value))}
+                            className="w-16 accent-sky-600"
+                          />
+                          <span className="font-mono text-[11px] text-slate-800 w-4 tabular-nums">
+                            {airLineWidth}
+                          </span>
+                        </label>
+
+                        <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                          Eraser
+                          <input
+                            type="range"
+                            min={30}
+                            max={120}
+                            step={5}
+                            value={airEraserRadius}
+                            onChange={(e) => setAirEraserRadius(Number(e.target.value))}
+                            className="w-16 accent-rose-600"
+                          />
+                          <span className="font-mono text-[11px] text-slate-800 w-7 tabular-nums">
+                            {airEraserRadius}
+                          </span>
+                        </label>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setAirGlow((prev) => !prev)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                          airGlow
-                            ? 'bg-violet-600 text-white'
-                            : 'border border-slate-200 bg-white text-slate-700'
-                        }`}
-                      >
-                        Glow
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {/* Background mode: Live AR / Dark / Light */}
+                        <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                          {(
+                            [
+                              ['ar', 'Live AR'],
+                              ['dark', 'Dark'],
+                              ['light', 'Light'],
+                            ] as const
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => setAirBgMode(id)}
+                              className={`rounded-md px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+                                airBgMode === id
+                                  ? 'bg-slate-900 text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setAirShowSkeleton((prev) => !prev)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                          airShowSkeleton
-                            ? 'bg-cyan-600 text-white'
-                            : 'border border-slate-200 bg-white text-slate-700'
-                        }`}
-                      >
-                        Skeleton
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => setAirShapeSnap((prev) => !prev)}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                            airShapeSnap
+                              ? 'bg-emerald-600 text-white'
+                              : 'border border-slate-200 bg-white text-slate-700'
+                          }`}
+                          title="Auto-snap drawn circles, squares, triangles, lines & arrows"
+                        >
+                          <Shapes className="h-3 w-3" />
+                          Shapes
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setAirGlow((prev) => !prev)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                            airGlow
+                              ? 'bg-violet-600 text-white'
+                              : 'border border-slate-200 bg-white text-slate-700'
+                          }`}
+                        >
+                          Glow
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setAirShowSkeleton((prev) => !prev)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                            airShowSkeleton
+                              ? 'bg-cyan-600 text-white'
+                              : 'border border-slate-200 bg-white text-slate-700'
+                          }`}
+                        >
+                          Skeleton
+                        </button>
+
+                        {Math.abs(airZoom - 1) > 0.04 && (
+                          <button
+                            type="button"
+                            onClick={() => airRef.current?.resetBoardView()}
+                            className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50 px-2 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-100 cursor-pointer"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Reset View
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}

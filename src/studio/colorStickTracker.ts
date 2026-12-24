@@ -1,10 +1,8 @@
 /**
- * Advanced browser-local dual Stick / Pen-Tip Tracker (V2).
- * Upgrades over naive centroid tracking:
- * 1. Connected-component blob clustering (ignores scattered room/shirt noise).
- * 2. Hand-palm exclusion zones from MediaPipe so skin/hands NEVER hijack sticks.
- * 3. Compact tip-size scoring (rejects huge walls, faces, or broad shirts).
- * 4. Distinct-blob separation so S1 and S2 never collapse onto the same object.
+ * Fast, indoor-light-friendly dual Color-Tip Stick Tracker (V3).
+ * - Tolerates low indoor saturation & fast swinging motion blur.
+ * - Uses small palm-core exclusion zones (never deletes a pen tip held in hand).
+ * - Supports live debug overlay so users can immediately see matched tip pixels.
  */
 
 export interface HsvColor {
@@ -29,7 +27,6 @@ export interface TrackedStickTip {
   /** Normalized 0..1 screen coordinates (already mirrored if requested). */
   x: number;
   y: number;
-  /** Anchor point (nearest grip/hand base in normalized screen space) if available. */
   anchorX?: number;
   anchorY?: number;
   area: number;
@@ -44,27 +41,33 @@ export interface HandExcludeZone {
   r: number;
 }
 
-const STORAGE_KEY = 'kinetix_stick_profiles_v2';
+export interface StickDebugPixel {
+  x: number; // normalized 0..1 screen coords
+  y: number;
+  id: 'S1' | 'S2';
+}
 
-// Skin-free defaults: Neon Green & Electric Blue (far away from human skin hues)
+const STORAGE_KEY = 'kinetix_stick_profiles_v3';
+
+// High-contrast, skin-free default colors (Neon Green & Bright Blue)
 export const DEFAULT_STICK_PROFILES: [StickProfile, StickProfile] = [
   {
     id: 'S1',
     label: 'Stick 1',
     hex: '#22c55e',
-    hsv: { h: 132, s: 0.72, v: 0.75 },
-    hueTol: 20,
-    minSat: 0.44,
-    minVal: 0.34,
+    hsv: { h: 132, s: 0.58, v: 0.65 },
+    hueTol: 26,
+    minSat: 0.28,
+    minVal: 0.24,
   },
   {
     id: 'S2',
     label: 'Stick 2',
     hex: '#3b82f6',
-    hsv: { h: 212, s: 0.78, v: 0.8 },
-    hueTol: 20,
-    minSat: 0.44,
-    minVal: 0.32,
+    hsv: { h: 212, s: 0.62, v: 0.7 },
+    hueTol: 26,
+    minSat: 0.28,
+    minVal: 0.24,
   },
 ];
 
@@ -98,9 +101,9 @@ function hueDistance(a: number, b: number): number {
   return d > 180 ? 360 - d : d;
 }
 
-function isSkinTone(hsv: HsvColor): boolean {
-  const inSkinHue = hsv.h <= 46 || hsv.h >= 342;
-  return inSkinHue && hsv.s >= 0.16 && hsv.s <= 0.68 && hsv.v >= 0.25 && hsv.v <= 0.96;
+function isLikelySkin(hsv: HsvColor): boolean {
+  const inSkinHue = hsv.h <= 42 || hsv.h >= 344;
+  return inSkinHue && hsv.s >= 0.16 && hsv.s <= 0.62 && hsv.v >= 0.28 && hsv.v <= 0.94;
 }
 
 export function loadStickProfiles(): [StickProfile, StickProfile] {
@@ -134,8 +137,6 @@ interface BlobCandidate {
   cy: number;
   count: number;
   score: number;
-  w: number;
-  h: number;
 }
 
 export class ColorStickTracker {
@@ -159,8 +160,7 @@ export class ColorStickTracker {
   }
 
   /**
-   * Captures a small patch around normalized screen coords (nx, ny) to calibrate a stick tip.
-   * Respects object-cover framing of the webcam inside the container (containerW x containerH).
+   * Samples a 5x5 patch at normalized screen coords (nx, ny) aligned with object-cover framing.
    */
   sampleColorAt(
     video: HTMLVideoElement,
@@ -191,10 +191,10 @@ export class ColorStickTracker {
     const sx = Math.round((srcX / vw) * (this.w - 1));
     const sy = Math.round((srcY / vh) * (this.h - 1));
 
-    const rx = Math.max(0, sx - 1);
-    const ry = Math.max(0, sy - 1);
-    const rw = Math.min(3, this.w - rx);
-    const rh = Math.min(3, this.h - ry);
+    const rx = Math.max(0, sx - 2);
+    const ry = Math.max(0, sy - 2);
+    const rw = Math.min(5, this.w - rx);
+    const rh = Math.min(5, this.h - ry);
     const d = this.ctx.getImageData(rx, ry, rw, rh).data;
 
     let rSum = 0;
@@ -220,7 +220,10 @@ export class ColorStickTracker {
     toleranceScale: number,
     ignoreSkin: boolean,
     excludeHands: HandExcludeZone[],
-    avoidNorm?: { x: number; y: number }
+    avoidNorm: { x: number; y: number } | undefined,
+    collectDebugId: 'S1' | 'S2' | null,
+    debugOut: StickDebugPixel[],
+    mapToScreenNorm: (nxV: number, nyV: number) => { x: number; y: number }
   ): BlobCandidate | null {
     const W = this.w;
     const H = this.h;
@@ -229,21 +232,24 @@ export class ColorStickTracker {
     mask.fill(0);
     visited.fill(0);
 
-    const effTol = Math.max(8, Math.min(42, profile.hueTol * toleranceScale));
-    const effMinSat = Math.max(0.18, Math.min(0.75, profile.minSat / Math.sqrt(toleranceScale)));
-    const effMinVal = Math.max(0.18, Math.min(0.7, profile.minVal / Math.sqrt(toleranceScale)));
+    const effTol = Math.max(12, Math.min(50, profile.hueTol * toleranceScale));
+    const isGrayishTarget = profile.hsv.s < 0.22;
+    const effMinSat = isGrayishTarget
+      ? 0
+      : Math.max(0.14, Math.min(0.68, profile.minSat / Math.sqrt(toleranceScale)));
+    const effMinVal = Math.max(0.14, Math.min(0.65, profile.minVal / Math.sqrt(toleranceScale)));
 
-    // Build binary mask for this stick's target color
     for (let y = 0; y < H; y++) {
       const ny = y / H;
       const rowBase = y * W;
       for (let x = 0; x < W; x++) {
         const nx = x / W;
-        // Skip pixels inside palm/grip exclusion circles so hand NEVER triggers as stick!
+
         let inHand = false;
         for (let hIdx = 0; hIdx < excludeHands.length; hIdx++) {
           const hz = excludeHands[hIdx];
-          if (Math.hypot(nx - hz.cx, ny - hz.cy) <= hz.r) {
+          // Square-normalized aspect check matching real pixel shape
+          if (Math.hypot((nx - hz.cx) * 1.33, ny - hz.cy) <= hz.r) {
             inHand = true;
             break;
           }
@@ -253,19 +259,30 @@ export class ColorStickTracker {
         const idx = rowBase + x;
         const p = idx * 4;
         const hsv = rgbToHsv(data[p], data[p + 1], data[p + 2]);
-        if (hsv.s < effMinSat || hsv.v < effMinVal) continue;
-        if (ignoreSkin && isSkinTone(hsv)) continue;
-        if (hueDistance(hsv.h, profile.hsv.h) <= effTol) {
-          mask[idx] = 1;
+        if (hsv.v < effMinVal) continue;
+
+        if (isGrayishTarget) {
+          // Allow bright white/silver pen tips or flashlights
+          if (hsv.s > 0.28 || Math.abs(hsv.v - profile.hsv.v) > 0.26 * toleranceScale) continue;
+        } else {
+          if (hsv.s < effMinSat) continue;
+          if (ignoreSkin && isLikelySkin(hsv)) continue;
+          if (hueDistance(hsv.h, profile.hsv.h) > effTol) continue;
+        }
+
+        mask[idx] = 1;
+        if (collectDebugId && (x % 2 === 0 && y % 2 === 0) && debugOut.length < 220) {
+          const pt = mapToScreenNorm(nx, ny);
+          debugOut.push({ x: pt.x, y: pt.y, id: collectDebugId });
         }
       }
     }
 
-    // Connected-component BFS to isolate compact stick-tip blobs
+    // Connected-component clustering (motion-blur & small-tip friendly)
     let best: BlobCandidate | null = null;
     const queue = this.queue;
-    const minArea = 5;
-    const maxArea = 680; // reject huge walls / shirts / background curtains
+    const minArea = 3;
+    const maxArea = 1300;
 
     for (let y = 0; y < H; y++) {
       const rowBase = y * W;
@@ -296,7 +313,6 @@ export class ColorStickTracker {
           if (cy < minY) minY = cy;
           if (cy > maxY) maxY = cy;
 
-          // 4-neighbors
           if (cx > 0 && mask[cur - 1] && !visited[cur - 1]) {
             visited[cur - 1] = 1;
             queue[tail++] = cur - 1;
@@ -322,21 +338,20 @@ export class ColorStickTracker {
         const cy = sumY / count;
         if (avoidNorm) {
           const dist = Math.hypot(cx / W - avoidNorm.x, cy / H - avoidNorm.y);
-          if (dist < 0.08) continue;
+          if (dist < 0.06) continue;
         }
 
         const bw = maxX - minX + 1;
         const bh = maxY - minY + 1;
         const fillRatio = count / Math.max(1, bw * bh);
         const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
-        // Favor compact round/square tape tips over long stray edges
-        if (aspect > 4.2 || fillRatio < 0.22) continue;
+        if (aspect > 8.0 || fillRatio < 0.12) continue;
 
-        // Sweet-spot bonus around typical pen/drumstick tip size (12..140 px on 128x96)
-        const sizeQuality = count <= 180 ? 1.0 : Math.max(0.35, 1 - (count - 180) / 700);
-        const score = count * fillRatio * sizeQuality;
+        // Sweet spot favors compact pen/stick tips over giant walls
+        const sizeQuality = count <= 260 ? 1.0 : Math.max(0.35, 1 - (count - 260) / 1100);
+        const score = count * (0.4 + fillRatio) * sizeQuality;
         if (!best || score > best.score) {
-          best = { cx, cy, count, score, w: bw, h: bh };
+          best = { cx, cy, count, score };
         }
       }
     }
@@ -344,9 +359,6 @@ export class ColorStickTracker {
     return best;
   }
 
-  /**
-   * Detects both physical stick tips with hand-palm exclusion & connected-component filtering.
-   */
   detect(
     video: HTMLVideoElement,
     profiles: [StickProfile, StickProfile],
@@ -357,30 +369,21 @@ export class ColorStickTracker {
       toleranceScale?: number;
       ignoreSkin?: boolean;
       excludeHands?: HandExcludeZone[];
+      collectDebug?: boolean;
     }
-  ): [TrackedStickTip, TrackedStickTip] {
-    const empty: [TrackedStickTip, TrackedStickTip] = [
+  ): { tips: [TrackedStickTip, TrackedStickTip]; debugPixels: StickDebugPixel[] } {
+    const tips: [TrackedStickTip, TrackedStickTip] = [
       { id: 'S1', found: false, x: 0, y: 0, area: 0, confidence: 0, hex: profiles[0].hex },
       { id: 'S2', found: false, x: 0, y: 0, area: 0, confidence: 0, hex: profiles[1].hex },
     ];
+    const debugPixels: StickDebugPixel[] = [];
+
     if (!this.ctx || video.readyState < 2 || video.videoWidth === 0 || containerW === 0 || containerH === 0) {
-      return empty;
+      return { tips, debugPixels };
     }
 
     this.ctx.drawImage(video, 0, 0, this.w, this.h);
     const data = this.ctx.getImageData(0, 0, this.w, this.h).data;
-
-    const tolScale = options?.toleranceScale ?? 1.0;
-    const excludeHands = options?.excludeHands ?? [];
-
-    // Automatically disable skin filter only if the user explicitly calibrated a skin-like hue
-    const s1Skin = isSkinTone(profiles[0].hsv);
-    const s2Skin = isSkinTone(profiles[1].hsv);
-    const ignoreSkinGlobal = options?.ignoreSkin ?? true;
-
-    const blob0 = this.findBestBlob(data, profiles[0], tolScale, ignoreSkinGlobal && !s1Skin, excludeHands);
-    const avoid = blob0 ? { x: blob0.cx / this.w, y: blob0.cy / this.h } : undefined;
-    const blob1 = this.findBestBlob(data, profiles[1], tolScale, ignoreSkinGlobal && !s2Skin, excludeHands, avoid);
 
     const vw = video.videoWidth;
     const vh = video.videoHeight;
@@ -399,9 +402,41 @@ export class ColorStickTracker {
       return { x: Math.max(0, Math.min(1, nx)), y: Math.max(0, Math.min(1, ny)) };
     };
 
+    const tolScale = options?.toleranceScale ?? 1.0;
+    const excludeHands = options?.excludeHands ?? [];
+    const ignoreSkinGlobal = options?.ignoreSkin ?? true;
+    const collectDebug = Boolean(options?.collectDebug);
+
+    const s1Skin = isLikelySkin(profiles[0].hsv);
+    const s2Skin = isLikelySkin(profiles[1].hsv);
+
+    const blob0 = this.findBestBlob(
+      data,
+      profiles[0],
+      tolScale,
+      ignoreSkinGlobal && !s1Skin,
+      excludeHands,
+      undefined,
+      collectDebug ? 'S1' : null,
+      debugPixels,
+      mapToScreenNorm
+    );
+    const avoid = blob0 ? { x: blob0.cx / this.w, y: blob0.cy / this.h } : undefined;
+    const blob1 = this.findBestBlob(
+      data,
+      profiles[1],
+      tolScale,
+      ignoreSkinGlobal && !s2Skin,
+      excludeHands,
+      avoid,
+      collectDebug ? 'S2' : null,
+      debugPixels,
+      mapToScreenNorm
+    );
+
     const findNearestHandAnchor = (nxVideo: number, nyVideo: number) => {
       let bestAnchor: { x: number; y: number } | undefined;
-      let bestDist = 0.42;
+      let bestDist = 0.45;
       for (const hz of excludeHands) {
         const d = Math.hypot(nxVideo - hz.cx, nyVideo - hz.cy);
         if (d < bestDist) {
@@ -417,7 +452,7 @@ export class ColorStickTracker {
       const nyV = blob0.cy / this.h;
       const pt = mapToScreenNorm(nxV, nyV);
       const anchor = findNearestHandAnchor(nxV, nyV);
-      empty[0] = {
+      tips[0] = {
         id: 'S1',
         found: true,
         x: pt.x,
@@ -425,16 +460,17 @@ export class ColorStickTracker {
         anchorX: anchor?.x,
         anchorY: anchor?.y,
         area: blob0.count,
-        confidence: Math.min(100, Math.round(45 + blob0.score * 0.9)),
+        confidence: Math.min(100, Math.round(40 + blob0.score)),
         hex: profiles[0].hex,
       };
     }
+
     if (blob1) {
       const nxV = blob1.cx / this.w;
       const nyV = blob1.cy / this.h;
       const pt = mapToScreenNorm(nxV, nyV);
       const anchor = findNearestHandAnchor(nxV, nyV);
-      empty[1] = {
+      tips[1] = {
         id: 'S2',
         found: true,
         x: pt.x,
@@ -442,11 +478,11 @@ export class ColorStickTracker {
         anchorX: anchor?.x,
         anchorY: anchor?.y,
         area: blob1.count,
-        confidence: Math.min(100, Math.round(45 + blob1.score * 0.9)),
+        confidence: Math.min(100, Math.round(40 + blob1.score)),
         hex: profiles[1].hex,
       };
     }
 
-    return empty;
+    return { tips, debugPixels };
   }
 }

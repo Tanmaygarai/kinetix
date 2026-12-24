@@ -164,6 +164,7 @@ export function AirMusicCanvas({
   const [pickingStick, setPickingStick] = useState<'S1' | 'S2' | null>(null);
   const [stickTolScale, setStickTolScale] = useState<number>(1.0);
   const [ignoreHands, setIgnoreHands] = useState<boolean>(true);
+  const [showStickMask, setShowStickMask] = useState<boolean>(false);
   const [stickLock, setStickLock] = useState<{ S1: boolean; S2: boolean }>({ S1: false, S2: false });
   const [lastPlayed, setLastPlayed] = useState<string>('Aim 1 finger & Pinch or Tap down to play');
   const recentNotesRef = useRef<Array<{ label: string; t: number }>>([]);
@@ -179,6 +180,7 @@ export function AirMusicCanvas({
   const stickProfilesRef = useRef(stickProfiles);
   const stickTolRef = useRef(stickTolScale);
   const ignoreHandsRef = useRef(ignoreHands);
+  const showStickMaskRef = useRef(showStickMask);
   const mirrorRef = useRef(mirrorCamera);
   const settingsRef = useRef(settings);
 
@@ -193,6 +195,7 @@ export function AirMusicCanvas({
   stickProfilesRef.current = stickProfiles;
   stickTolRef.current = stickTolScale;
   ignoreHandsRef.current = ignoreHands;
+  showStickMaskRef.current = showStickMask;
   mirrorRef.current = mirrorCamera;
   settingsRef.current = settings;
 
@@ -413,19 +416,29 @@ export function AirMusicCanvas({
         );
         if (sampled) {
           const idx = pickingStick === 'S1' ? 0 : 1;
+          const minSat =
+            sampled.hsv.s < 0.22
+              ? 0
+              : Math.max(0.16, Math.min(0.42, sampled.hsv.s * 0.45));
+          const minVal = Math.max(0.16, Math.min(0.38, sampled.hsv.v * 0.42));
           setStickProfiles((prev) => {
             const next: [StickProfile, StickProfile] = [prev[0], prev[1]];
             next[idx] = {
               ...prev[idx],
               hex: sampled.hex,
               hsv: sampled.hsv,
-              minSat: Math.max(0.24, Math.min(0.5, sampled.hsv.s * 0.55)),
-              minVal: Math.max(0.2, Math.min(0.45, sampled.hsv.v * 0.48)),
+              hueTol: 28,
+              minSat,
+              minVal,
             };
             saveStickProfiles(next);
             return next;
           });
-          setLastPlayed(`${pickingStick} color saved (${sampled.hex.toUpperCase()})`);
+          fingerFiltersRef.current.get(pickingStick)?.reset();
+          stickTrailsRef.current[pickingStick] = [];
+          setLastPlayed(`${pickingStick} locked (${sampled.hex.toUpperCase()}) — swing tip down to play`);
+        } else {
+          setLastPlayed('Camera not ready yet — click Start Camera first');
         }
         setPickingStick(null);
         return;
@@ -649,12 +662,13 @@ export function AirMusicCanvas({
 
       // 3. Process Stick Tip Mode (2 physical drumsticks / colored pens) OR Hand Fingers
       const hands = settingsRef.current.enableGestures ? rawHandsRef.current : [];
+      const seenFingerKeys = new Set<string>();
 
       if (fingerModeRef.current === 'sticks' && video && video.readyState >= 2) {
         if (!stickTrackerRef.current) {
           stickTrackerRef.current = new ColorStickTracker();
         }
-        // Build live hand-palm exclusion zones from MediaPipe so skin/hands never hijack sticks
+        // Build tight palm-core exclusion zones so skin stays masked without hiding short pen tips held in hand
         const excludeHands: HandExcludeZone[] = [];
         if (ignoreHandsRef.current) {
           for (const hand of hands) {
@@ -665,13 +679,13 @@ export function AirMusicCanvas({
               excludeHands.push({
                 cx: hand.palmCenter.x,
                 cy: hand.palmCenter.y,
-                r: Math.max(0.065, Math.min(0.14, span * 0.92)),
+                r: Math.max(0.035, Math.min(0.075, span * 0.48)),
               });
             }
           }
         }
 
-        const detected = stickTrackerRef.current.detect(
+        const { tips: detected, debugPixels } = stickTrackerRef.current.detect(
           video,
           stickProfilesRef.current,
           w,
@@ -681,10 +695,26 @@ export function AirMusicCanvas({
             toleranceScale: stickTolRef.current,
             ignoreSkin: true,
             excludeHands,
+            collectDebug: showStickMaskRef.current,
           }
         );
 
-        // Gently draw subtle dashed rings showing masked palm exclusion zones
+        // Live debug overlay showing exact matched color pixels for S1 & S2
+        if (showStickMaskRef.current && debugPixels.length > 0) {
+          const s1Hex = stickProfilesRef.current[0].hex;
+          const s2Hex = stickProfilesRef.current[1].hex;
+          ctx.save();
+          ctx.globalAlpha = 0.72;
+          for (const dp of debugPixels) {
+            ctx.fillStyle = dp.id === 'S1' ? s1Hex : s2Hex;
+            ctx.beginPath();
+            ctx.arc(dp.x * w, dp.y * h, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+
+        // Gently draw subtle dashed rings showing masked palm-core exclusion zones
         if (ignoreHandsRef.current && excludeHands.length > 0 && showSkeletonRef.current) {
           const vw = video.videoWidth;
           const vh = video.videoHeight;
@@ -700,7 +730,7 @@ export function AirMusicCanvas({
             ctx.save();
             ctx.setLineDash([4, 4]);
             ctx.beginPath();
-            ctx.arc(sx, sy, hz.r * Math.min(w, h) * 0.9, 0, Math.PI * 2);
+            ctx.arc(sx, sy, hz.r * Math.min(w, h) * 0.72, 0, Math.PI * 2);
             ctx.strokeStyle = 'rgba(248, 113, 113, 0.35)';
             ctx.lineWidth = 1.5;
             ctx.stroke();
@@ -721,9 +751,11 @@ export function AirMusicCanvas({
           if (!tip.found) {
             fingerPrevTargetRef.current.set(tip.id, null);
             fingerPrevYRef.current.delete(tip.id);
+            fingerFiltersRef.current.get(tip.id)?.reset();
             while (trail.length > 0 && now - trail[0].t > 180) trail.shift();
             continue;
           }
+          seenFingerKeys.add(tip.id);
 
           let filter = fingerFiltersRef.current.get(tip.id);
           if (!filter) {
@@ -749,10 +781,10 @@ export function AirMusicCanvas({
           if (target) {
             const shouldFire =
               triggerModeRef.current === 'tap'
-                ? vy > 260 && now - lastHit > 165 && now - lastKey > 130
+                ? vy > 140 && now - lastHit > 165 && now - lastKey > 130
                 : target !== prevTarget && now - lastHit > 160 && now - lastKey > 130;
             if (shouldFire) {
-              triggerHit(target, sm.x, sm.y, w, h, Math.min(1, Math.max(0.68, vy / 620)));
+              triggerHit(target, sm.x, sm.y, w, h, Math.min(1, Math.max(0.68, vy / 520)));
               fingerCooldownRef.current.set(tip.id, now);
               keyCooldownRef.current.set(target, now);
             }
@@ -814,8 +846,6 @@ export function AirMusicCanvas({
           ctx.restore();
         }
       }
-
-      const seenFingerKeys = new Set<string>();
 
       if (fingerModeRef.current !== 'sticks')
       for (let hi = 0; hi < hands.length; hi++) {
@@ -1039,7 +1069,7 @@ export function AirMusicCanvas({
       <canvas
         ref={canvasRef}
         onPointerDown={handlePointerDown}
-        className="h-full w-full touch-none cursor-pointer"
+        className={`h-full w-full touch-none ${pickingStick ? 'cursor-crosshair' : 'cursor-pointer'}`}
       />
 
       {/* Top status badge & Stick Calibration chips */}
@@ -1058,7 +1088,13 @@ export function AirMusicCanvas({
                 <button
                   key={sp.id}
                   type="button"
-                  onClick={() => setPickingStick(activePick ? null : sp.id)}
+                  onClick={() => {
+                    if (!activePick) {
+                      setBgMode('ar');
+                      if (!cameraActive) onStartCamera();
+                    }
+                    setPickingStick(activePick ? null : sp.id);
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
                     activePick
                       ? 'border-amber-300 bg-amber-500 text-slate-950'
@@ -1072,10 +1108,23 @@ export function AirMusicCanvas({
                     className="h-3 w-3 rounded-full border border-white/80 shrink-0"
                     style={{ backgroundColor: sp.hex }}
                   />
-                  {activePick ? `Picking ${sp.id}...` : `${sp.id}${locked ? ' ●' : ''}`}
+                  {activePick ? `Tap ${sp.id}...` : `Pick ${sp.id}${locked ? ' ●' : ''}`}
                 </button>
               );
             })}
+
+            <button
+              type="button"
+              onClick={() => setShowStickMask((v) => !v)}
+              className={`rounded-xl border px-2 py-1.5 text-[10px] font-semibold cursor-pointer ${
+                showStickMask
+                  ? 'border-sky-400/70 bg-sky-600/35 text-sky-100'
+                  : 'border-white/20 bg-slate-950/80 text-slate-300'
+              }`}
+              title="Show live matched color dots on camera to verify stick tip tracking"
+            >
+              {showStickMask ? 'Mask: On' : 'Mask: Off'}
+            </button>
 
             <button
               type="button"
@@ -1085,7 +1134,7 @@ export function AirMusicCanvas({
                   ? 'border-rose-400/60 bg-rose-600/30 text-rose-100'
                   : 'border-white/20 bg-slate-950/80 text-slate-300'
               }`}
-              title="Mask out your hand palm so skin/hands never track as sticks"
+              title="Mask out your hand palm core so skin never tracks as sticks"
             >
               {ignoreHands ? 'Hand Mask: On' : 'Hand Mask: Off'}
             </button>
@@ -1227,7 +1276,9 @@ export function AirMusicCanvas({
               type="button"
               onClick={() => {
                 setFingerMode('sticks');
-                setLastPlayed('Hold 2 colored-tip pens/sticks & click Pick S1 / S2');
+                setBgMode('ar');
+                if (!cameraActive) onStartCamera();
+                setLastPlayed('Click Pick S1 → tap stick tip on camera (turn on Mask to check dots)');
               }}
               className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
                 fingerMode === 'sticks' ? 'bg-fuchsia-600 text-white' : 'text-slate-300'

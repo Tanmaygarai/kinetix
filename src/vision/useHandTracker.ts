@@ -204,6 +204,7 @@ export function useHandTracker({
   const modelSourceRef = useRef<'local' | 'cdn' | null>(null);
   const rafRef = useRef<number | null>(null);
   const activeRef = useRef(false);
+  const startInFlightRef = useRef(false);
   const lastVideoTimeRef = useRef(-1);
   const lastUiPushRef = useRef(0);
   const frameTimestampsRef = useRef<number[]>([]);
@@ -300,6 +301,7 @@ export function useHandTracker({
 
   const stopCamera = useCallback((preserveError = false) => {
     activeRef.current = false;
+    startInFlightRef.current = false;
 
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -351,11 +353,20 @@ export function useHandTracker({
 
   const attachVideoElement = useCallback((video: HTMLVideoElement | null) => {
     videoRef.current = video;
-    if (video && streamRef.current && video.srcObject !== streamRef.current) {
-      video.srcObject = streamRef.current;
-      video.play().catch(() => {
-        // Autoplay promise may resolve once metadata loads
-      });
+    if (video) {
+      video.muted = true;
+      video.playsInline = true;
+      if (streamRef.current && video.srcObject !== streamRef.current) {
+        video.srcObject = streamRef.current;
+        video.onloadedmetadata = () => {
+          video.play().catch(() => {
+            // Autoplay fallback
+          });
+        };
+        video.play().catch(() => {
+          // Autoplay promise may resolve once metadata loads
+        });
+      }
     }
   }, []);
 
@@ -654,8 +665,14 @@ export function useHandTracker({
         return;
       }
 
+      // Guard against duplicate clicks while camera is already requesting/loading/running
+      if (!override && (startInFlightRef.current || activeRef.current)) {
+        return;
+      }
+
       // Stop any existing stream first
       stopCamera(false);
+      startInFlightRef.current = true;
       setErrorInfo(null);
       setSourceType('webcam');
       setCameraStatus('requesting');
@@ -663,7 +680,7 @@ export function useHandTracker({
       const deviceId = override?.deviceId !== undefined ? override.deviceId : selectedDeviceId;
       const facing = override?.facingMode ?? settingsRef.current.facingMode;
 
-      const videoConstraints: MediaTrackConstraints = deviceId
+      const primaryConstraints: MediaTrackConstraints = deviceId
         ? {
             deviceId: { exact: deviceId },
             width: { ideal: 1280 },
@@ -678,24 +695,40 @@ export function useHandTracker({
       let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraints,
+          video: primaryConstraints,
           audio: false,
         });
       } catch (err) {
-        // Retry without rigid width/height while preserving the selected virtual camera deviceId
-        if (err instanceof DOMException && err.name === 'OverconstrainedError') {
+        const canRetryBasic =
+          err instanceof DOMException &&
+          (err.name === 'OverconstrainedError' ||
+            err.name === 'NotFoundError' ||
+            err.name === 'DevicesNotFoundError' ||
+            err.name === 'TypeError');
+        if (canRetryBasic) {
           try {
+            // Try simple default video stream (clears stale deviceId or unsupported 720p constraint)
             stream = await navigator.mediaDevices.getUserMedia({
-              video: deviceId ? { deviceId: { exact: deviceId } } : true,
+              video: true,
               audio: false,
             });
+            if (deviceId) setSelectedDeviceId('');
           } catch (retryErr) {
+            startInFlightRef.current = false;
             const info = mapMediaError(retryErr);
             setErrorInfo(info);
-            setCameraStatus(info.code === 'permission-denied' ? 'permission-denied' : info.code === 'no-camera' ? 'no-camera' : 'error');
+            if (info.code === 'permission-denied') setPermissionState('denied');
+            setCameraStatus(
+              info.code === 'permission-denied'
+                ? 'permission-denied'
+                : info.code === 'no-camera'
+                ? 'no-camera'
+                : 'error'
+            );
             return;
           }
         } else {
+          startInFlightRef.current = false;
           const info = mapMediaError(err);
           setErrorInfo(info);
           if (info.code === 'permission-denied') setPermissionState('denied');
@@ -708,6 +741,12 @@ export function useHandTracker({
           );
           return;
         }
+      }
+
+      // User might have stopped camera while waiting for permission dialog
+      if (!startInFlightRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
       }
 
       setPermissionState('granted');
@@ -730,9 +769,17 @@ export function useHandTracker({
 
       // Attach stream to video element immediately so user sees live preview even while model initializes
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+        const v = videoRef.current;
+        v.muted = true;
+        v.playsInline = true;
+        v.srcObject = stream;
+        v.onloadedmetadata = () => {
+          v.play().catch(() => {
+            // Safe fallback
+          });
+        };
         try {
-          await videoRef.current.play();
+          await v.play();
         } catch {
           // Safe fallback if play awaits metadata
         }
@@ -740,37 +787,26 @@ export function useHandTracker({
 
       await refreshDevices();
 
-      // Load MediaPipe Hand Landmarker model once and reuse across camera restarts
+      // Load MediaPipe Hand Landmarker model once and reuse across camera restarts.
+      // Even if model loading fails, KEEP the live camera stream active so camera preview & Sticks mode still work!
       if (!landmarkerRef.current) {
         setCameraStatus('loading-model');
         try {
           const loaded = await createHandLandmarkerInstance();
           landmarkerRef.current = loaded.landmarker;
           modelSourceRef.current = loaded.source;
-        } catch (err) {
-          stream.getTracks().forEach((t) => t.stop());
-          streamRef.current = null;
-          if (videoRef.current) videoRef.current.srcObject = null;
-          setErrorInfo({
-            code: 'model-error',
-            title: 'Hand tracking model failed to load',
-            message:
-              err instanceof Error
-                ? err.message
-                : 'Could not initialize the MediaPipe Hand Landmarker model.',
-            suggestion:
-              'Check your network connection or reload the page. WebGL and WebAssembly must be enabled in your browser.',
-          });
-          setCameraStatus('error');
-          return;
+        } catch {
+          modelSourceRef.current = null;
         }
       }
 
       // Ensure video is still active (user might have clicked Stop while model loaded)
       if (!streamRef.current) {
+        startInFlightRef.current = false;
         return;
       }
 
+      startInFlightRef.current = false;
       activeRef.current = true;
       setCameraStatus('active');
       setTelemetry({

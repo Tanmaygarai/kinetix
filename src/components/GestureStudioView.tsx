@@ -1130,6 +1130,74 @@ export function GestureStudioView({
                   </div>
                 </>
               )}
+
+              {/* Visible camera status / error overlay during fullscreen AR modes */}
+              {activeFullscreen && (isBusy || (hasError && errorInfo)) && (
+                <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+                  <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-2xl">
+                    {isBusy ? (
+                      <>
+                        <Loader2 className="mx-auto h-7 w-7 animate-spin text-sky-600" />
+                        <p className="mt-3 text-sm font-semibold text-slate-900">
+                          {cameraStatus === 'requesting'
+                            ? 'Opening camera...'
+                            : 'Loading hand tracking model...'}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          Allow Camera access in your browser popup if prompted.
+                        </p>
+                      </>
+                    ) : (
+                      errorInfo && (
+                        <>
+                          <AlertTriangle className="mx-auto h-7 w-7 text-rose-600" />
+                          <p className="mt-2.5 text-sm font-semibold text-slate-900">
+                            {errorInfo.title}
+                          </p>
+                          <p className="mt-1 text-xs text-slate-600">{errorInfo.message}</p>
+                          {errorInfo.suggestion && (
+                            <p className="mt-1.5 text-[11px] text-slate-500">
+                              {errorInfo.suggestion}
+                            </p>
+                          )}
+                          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={onStartCamera}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
+                            >
+                              <Camera className="h-3.5 w-3.5" />
+                              Retry Camera
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onStartWindowCapture}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 cursor-pointer"
+                            >
+                              <MonitorUp className="h-3.5 w-3.5 text-sky-600" />
+                              Window
+                            </button>
+                            {errorInfo.code === 'permission-denied' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyUrl()}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-400 cursor-pointer"
+                              >
+                                {copiedUrl ? (
+                                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                                {copiedUrl ? 'Copied' : 'Copy URL'}
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* OCR & Air Math Result Strip */}
@@ -1753,7 +1821,7 @@ export function GestureStudioView({
             className={
               activeFullscreen
                 ? mode === 'airwrite' || mode === 'music' || mode === 'slash' || mode === 'trainer'
-                  ? 'pointer-events-none fixed bottom-0 right-0 h-px w-px overflow-hidden opacity-0'
+                  ? 'pointer-events-none fixed bottom-0 right-0 -z-10 h-12 w-16 overflow-hidden opacity-0'
                   : 'fixed bottom-24 right-3 z-[60] w-40 sm:bottom-20 sm:right-4 sm:w-52'
                 : 'flex flex-col gap-4'
             }

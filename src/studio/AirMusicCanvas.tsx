@@ -22,8 +22,10 @@ import type {
 import { airAudioSynth, type DrumId, type PianoVoice } from './airAudioSynth';
 import {
   ColorStickTracker,
+  DEFAULT_STICK_PROFILES,
   loadStickProfiles,
   saveStickProfiles,
+  type HandExcludeZone,
   type StickProfile,
 } from './colorStickTracker';
 import { OneEuroFilter2D } from './oneEuroFilter';
@@ -160,6 +162,9 @@ export function AirMusicCanvas({
     loadStickProfiles()
   );
   const [pickingStick, setPickingStick] = useState<'S1' | 'S2' | null>(null);
+  const [stickTolScale, setStickTolScale] = useState<number>(1.0);
+  const [ignoreHands, setIgnoreHands] = useState<boolean>(true);
+  const [stickLock, setStickLock] = useState<{ S1: boolean; S2: boolean }>({ S1: false, S2: false });
   const [lastPlayed, setLastPlayed] = useState<string>('Aim 1 finger & Pinch or Tap down to play');
   const recentNotesRef = useRef<Array<{ label: string; t: number }>>([]);
 
@@ -172,6 +177,8 @@ export function AirMusicCanvas({
   const fingerModeRef = useRef(fingerMode);
   const triggerModeRef = useRef(triggerMode);
   const stickProfilesRef = useRef(stickProfiles);
+  const stickTolRef = useRef(stickTolScale);
+  const ignoreHandsRef = useRef(ignoreHands);
   const mirrorRef = useRef(mirrorCamera);
   const settingsRef = useRef(settings);
 
@@ -184,6 +191,8 @@ export function AirMusicCanvas({
   fingerModeRef.current = fingerMode;
   triggerModeRef.current = triggerMode;
   stickProfilesRef.current = stickProfiles;
+  stickTolRef.current = stickTolScale;
+  ignoreHandsRef.current = ignoreHands;
   mirrorRef.current = mirrorCamera;
   settingsRef.current = settings;
 
@@ -645,13 +654,67 @@ export function AirMusicCanvas({
         if (!stickTrackerRef.current) {
           stickTrackerRef.current = new ColorStickTracker();
         }
+        // Build live hand-palm exclusion zones from MediaPipe so skin/hands never hijack sticks
+        const excludeHands: HandExcludeZone[] = [];
+        if (ignoreHandsRef.current) {
+          for (const hand of hands) {
+            const wrist = hand.landmarks[0];
+            const midMcp = hand.landmarks[9];
+            if (wrist && midMcp) {
+              const span = Math.hypot(midMcp.x - wrist.x, midMcp.y - wrist.y);
+              excludeHands.push({
+                cx: hand.palmCenter.x,
+                cy: hand.palmCenter.y,
+                r: Math.max(0.065, Math.min(0.14, span * 0.92)),
+              });
+            }
+          }
+        }
+
         const detected = stickTrackerRef.current.detect(
           video,
           stickProfilesRef.current,
           w,
           h,
-          mirrorRef.current
+          mirrorRef.current,
+          {
+            toleranceScale: stickTolRef.current,
+            ignoreSkin: true,
+            excludeHands,
+          }
         );
+
+        // Gently draw subtle dashed rings showing masked palm exclusion zones
+        if (ignoreHandsRef.current && excludeHands.length > 0 && showSkeletonRef.current) {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const scale = Math.max(w / vw, h / vh);
+          const dw = vw * scale;
+          const dh = vh * scale;
+          const dx = (w - dw) / 2;
+          const dy = (h - dh) / 2;
+          for (const hz of excludeHands) {
+            const sxRaw = dx + hz.cx * vw * scale;
+            const sy = dy + hz.cy * vh * scale;
+            const sx = mirrorRef.current ? w - sxRaw : sxRaw;
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.arc(sx, sy, hz.r * Math.min(w, h) * 0.9, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(248, 113, 113, 0.35)';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+
+        if (now - lastTelemetryPush > 150) {
+          setStickLock((prev) =>
+            prev.S1 === detected[0].found && prev.S2 === detected[1].found
+              ? prev
+              : { S1: detected[0].found, S2: detected[1].found }
+          );
+        }
 
         for (const tip of detected) {
           const trail = stickTrailsRef.current[tip.id];
@@ -695,6 +758,22 @@ export function AirMusicCanvas({
             }
           }
           fingerPrevTargetRef.current.set(tip.id, target);
+
+          // Virtual drumstick shaft connecting nearest hand grip to tracked stick tip
+          if (tip.anchorX !== undefined && tip.anchorY !== undefined) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(tip.anchorX * w, tip.anchorY * h);
+            ctx.lineTo(sm.x, sm.y);
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+            ctx.lineWidth = 4;
+            ctx.lineCap = 'round';
+            ctx.stroke();
+            ctx.strokeStyle = tip.hex;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.restore();
+          }
 
           // Render glowing stick motion trail
           if (trail.length >= 2) {
@@ -971,9 +1050,10 @@ export function AirMusicCanvas({
         </div>
 
         {fingerMode === 'sticks' && (
-          <div className="pointer-events-auto inline-flex items-center gap-1.5">
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
             {stickProfiles.map((sp) => {
               const activePick = pickingStick === sp.id;
+              const locked = stickLock[sp.id];
               return (
                 <button
                   key={sp.id}
@@ -982,7 +1062,9 @@ export function AirMusicCanvas({
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
                     activePick
                       ? 'border-amber-300 bg-amber-500 text-slate-950'
-                      : 'border-white/20 bg-slate-950/80 text-white hover:bg-white/15'
+                      : locked
+                      ? 'border-emerald-400/70 bg-slate-950/85 text-white'
+                      : 'border-white/20 bg-slate-950/80 text-slate-300 hover:bg-white/15'
                   }`}
                   title={`Click to pick ${sp.label} tip color from camera`}
                 >
@@ -990,10 +1072,55 @@ export function AirMusicCanvas({
                     className="h-3 w-3 rounded-full border border-white/80 shrink-0"
                     style={{ backgroundColor: sp.hex }}
                   />
-                  {activePick ? `Picking ${sp.id}...` : `Pick ${sp.id}`}
+                  {activePick ? `Picking ${sp.id}...` : `${sp.id}${locked ? ' ●' : ''}`}
                 </button>
               );
             })}
+
+            <button
+              type="button"
+              onClick={() => setIgnoreHands((v) => !v)}
+              className={`rounded-xl border px-2 py-1.5 text-[10px] font-semibold cursor-pointer ${
+                ignoreHands
+                  ? 'border-rose-400/60 bg-rose-600/30 text-rose-100'
+                  : 'border-white/20 bg-slate-950/80 text-slate-300'
+              }`}
+              title="Mask out your hand palm so skin/hands never track as sticks"
+            >
+              {ignoreHands ? 'Hand Mask: On' : 'Hand Mask: Off'}
+            </button>
+
+            <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-slate-950/80 px-2 py-1 text-[10px] text-slate-200">
+              <span>Match</span>
+              <input
+                type="range"
+                min={0.55}
+                max={1.6}
+                step={0.05}
+                value={stickTolScale}
+                onChange={(e) => setStickTolScale(Number(e.target.value))}
+                className="w-12 accent-sky-400"
+                title="Tighter (left) rejects background; wider (right) locks easier"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => {
+                const defs: [StickProfile, StickProfile] = [
+                  { ...DEFAULT_STICK_PROFILES[0] },
+                  { ...DEFAULT_STICK_PROFILES[1] },
+                ];
+                setStickProfiles(defs);
+                saveStickProfiles(defs);
+                setStickTolScale(1.0);
+                setLastPlayed('Reset to Neon Green (S1) & Electric Blue (S2)');
+              }}
+              className="rounded-xl border border-white/20 bg-slate-950/80 px-2 py-1.5 text-[10px] font-semibold text-slate-300 hover:text-white cursor-pointer"
+              title="Reset stick colors to Green & Blue"
+            >
+              Reset
+            </button>
           </div>
         )}
 

@@ -148,7 +148,9 @@ export function AirMusicCanvas({
   const [metronomeOn, setMetronomeOn] = useState(false);
   const [bpm, setBpm] = useState(110);
   const [groove, setGroove] = useState<'off' | 'lofi' | 'hiphop' | 'house'>('off');
-  const [lastPlayed, setLastPlayed] = useState<string>('Touch keys, use A-L keyboard, or wave 10 fingers');
+  const [fingerMode, setFingerMode] = useState<'index' | 'all'>('index');
+  const [triggerMode, setTriggerMode] = useState<'tap' | 'hover'>('tap');
+  const [lastPlayed, setLastPlayed] = useState<string>('Aim 1 finger & Pinch or Tap down to play');
   const recentNotesRef = useRef<Array<{ label: string; t: number }>>([]);
 
   const instrumentRef = useRef(instrument);
@@ -157,6 +159,8 @@ export function AirMusicCanvas({
   const bgModeRef = useRef(bgMode);
   const showSkeletonRef = useRef(showSkeleton);
   const mutedRef = useRef(muted);
+  const fingerModeRef = useRef(fingerMode);
+  const triggerModeRef = useRef(triggerMode);
   const mirrorRef = useRef(mirrorCamera);
   const settingsRef = useRef(settings);
 
@@ -166,12 +170,18 @@ export function AirMusicCanvas({
   bgModeRef.current = bgMode;
   showSkeletonRef.current = showSkeleton;
   mutedRef.current = muted;
+  fingerModeRef.current = fingerMode;
+  triggerModeRef.current = triggerMode;
   mirrorRef.current = mirrorCamera;
   settingsRef.current = settings;
 
   const activeHitsRef = useRef<Map<string, number>>(new Map());
   const fingerPrevTargetRef = useRef<Map<string, string | null>>(new Map());
+  const fingerPrevYRef = useRef<Map<string, { y: number; t: number }>>(new Map());
   const fingerCooldownRef = useRef<Map<string, number>>(new Map());
+  const handCooldownRef = useRef<Map<string, number>>(new Map());
+  const handPrevPinchRef = useRef<Map<string, boolean>>(new Map());
+  const keyCooldownRef = useRef<Map<string, number>>(new Map());
   const fingerFiltersRef = useRef<Map<string, OneEuroFilter2D>>(new Map());
   const particlesRef = useRef<FloatingNote[]>([]);
   const ripplesRef = useRef<HitRipple[]>([]);
@@ -607,8 +617,17 @@ export function AirMusicCanvas({
           ctx.restore();
         }
 
-        // Check all 5 fingertips on this hand
+        const isPinchingNow = hand.isPinching;
+        const wasPinching = handPrevPinchRef.current.get(hand.label) ?? false;
+        const pinchJustTriggered = isPinchingNow && !wasPinching;
+        handPrevPinchRef.current.set(hand.label, isPinchingNow);
+
+        // Select only Index fingertip in 'index' mode (prevents multi-touch spam) or all 5 in 'all' mode
+        const activeIndices = fingerModeRef.current === 'index' ? [8] : FINGERTIP_INDICES;
+        let handTriggeredThisFrame = false;
+
         for (const tipIdx of FINGERTIP_INDICES) {
+          const isActiveTip = activeIndices.includes(tipIdx);
           const lm = lms[tipIdx];
           const rawX = (mirrorRef.current ? 1 - lm.x : lm.x) * w;
           const rawY = lm.y * h;
@@ -617,29 +636,79 @@ export function AirMusicCanvas({
 
           let filter = fingerFiltersRef.current.get(fKey);
           if (!filter) {
-            filter = new OneEuroFilter2D(1.8, 0.14);
+            filter = new OneEuroFilter2D(1.8, 0.16);
             fingerFiltersRef.current.set(fKey, filter);
           }
           const sm = filter.filter(rawX, rawY, now);
+
+          if (!isActiveTip) {
+            // Subtle passive marker for non-triggering fingers
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sm.x, sm.y, 4, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+            ctx.fill();
+            ctx.restore();
+            continue;
+          }
+
           const target = hitTestPoint(sm.x, sm.y, w, h);
           const prevTarget = fingerPrevTargetRef.current.get(fKey) ?? null;
-          const lastHitAt = fingerCooldownRef.current.get(fKey) ?? 0;
+          const prevPos = fingerPrevYRef.current.get(fKey);
+          const vy =
+            prevPos && now - prevPos.t > 8
+              ? ((sm.y - prevPos.y) / (now - prevPos.t)) * 1000
+              : 0;
+          fingerPrevYRef.current.set(fKey, { y: sm.y, t: now });
 
-          if (target && (target !== prevTarget || now - lastHitAt > 420)) {
-            triggerHit(target, sm.x, sm.y, w, h, 0.85);
+          const lastFingerHit = fingerCooldownRef.current.get(fKey) ?? 0;
+          const lastHandHit = handCooldownRef.current.get(hand.label) ?? 0;
+          const lastKeyHit = target ? (keyCooldownRef.current.get(target) ?? 0) : 0;
+
+          let shouldTrigger = false;
+          if (target && !handTriggeredThisFrame) {
+            if (triggerModeRef.current === 'tap') {
+              // Crisp downward tap flick OR fresh pinch over target
+              const isDownTap = vy > 340 && now - lastFingerHit > 220;
+              const isPinchTap = tipIdx === 8 && pinchJustTriggered;
+              shouldTrigger =
+                (isDownTap || isPinchTap) &&
+                now - lastHandHit > 150 &&
+                now - lastKeyHit > 150;
+            } else {
+              // Hover mode: entry only (no auto-repeat while sitting still)
+              shouldTrigger =
+                target !== prevTarget &&
+                now - lastFingerHit > 180 &&
+                now - lastHandHit > 140 &&
+                now - lastKeyHit > 150;
+            }
+          }
+
+          if (shouldTrigger && target) {
+            triggerHit(target, sm.x, sm.y, w, h, Math.min(1, Math.max(0.65, vy / 650)));
             fingerCooldownRef.current.set(fKey, now);
+            handCooldownRef.current.set(hand.label, now);
+            keyCooldownRef.current.set(target, now);
+            handTriggeredThisFrame = true;
           }
           fingerPrevTargetRef.current.set(fKey, target);
 
-          // Glowing fingertip orb
+          // Glowing active fingertip reticle
           ctx.save();
           ctx.beginPath();
-          ctx.arc(sm.x, sm.y, target ? 10 : 7, 0, Math.PI * 2);
-          ctx.fillStyle = target ? '#38bdf8' : hand.label === 'Left' ? '#a78bfa' : '#34d399';
-          ctx.shadowColor = target ? '#38bdf8' : '#ffffff';
-          ctx.shadowBlur = target ? 18 : 8;
+          ctx.arc(sm.x, sm.y, target ? 11 : 8, 0, Math.PI * 2);
+          ctx.fillStyle = isPinchingNow
+            ? '#facc15'
+            : target
+            ? '#38bdf8'
+            : hand.label === 'Left'
+            ? '#a78bfa'
+            : '#34d399';
+          ctx.shadowColor = isPinchingNow ? '#facc15' : target ? '#38bdf8' : '#ffffff';
+          ctx.shadowBlur = target || isPinchingNow ? 20 : 8;
           ctx.fill();
-          ctx.lineWidth = 2;
+          ctx.lineWidth = 2.2;
           ctx.strokeStyle = '#ffffff';
           ctx.stroke();
           ctx.restore();
@@ -650,6 +719,7 @@ export function AirMusicCanvas({
       for (const k of Array.from(fingerPrevTargetRef.current.keys())) {
         if (!seenFingerKeys.has(k)) {
           fingerPrevTargetRef.current.set(k, null);
+          fingerPrevYRef.current.delete(k);
         }
       }
 
@@ -825,6 +895,50 @@ export function AirMusicCanvas({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Anti-spam Finger Mode: 1 Finger vs All 10 */}
+          <div className="inline-flex rounded-lg bg-white/10 p-0.5" title="Prevent accidental multi-touches">
+            <button
+              type="button"
+              onClick={() => setFingerMode('index')}
+              className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                fingerMode === 'index' ? 'bg-emerald-600 text-white' : 'text-slate-300'
+              }`}
+            >
+              1 Finger
+            </button>
+            <button
+              type="button"
+              onClick={() => setFingerMode('all')}
+              className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                fingerMode === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-300'
+              }`}
+            >
+              All 10
+            </button>
+          </div>
+
+          {/* Trigger Mode: Pinch/Tap vs Hover */}
+          <div className="inline-flex rounded-lg bg-white/10 p-0.5" title="Choose how keys/pads trigger">
+            <button
+              type="button"
+              onClick={() => setTriggerMode('tap')}
+              className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                triggerMode === 'tap' ? 'bg-amber-500 text-slate-950' : 'text-slate-300'
+              }`}
+            >
+              Tap/Pinch
+            </button>
+            <button
+              type="button"
+              onClick={() => setTriggerMode('hover')}
+              className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                triggerMode === 'hover' ? 'bg-amber-500 text-slate-950' : 'text-slate-300'
+              }`}
+            >
+              Touch
+            </button>
+          </div>
+
           {/* Groove Loop Selector */}
           <select
             value={groove}

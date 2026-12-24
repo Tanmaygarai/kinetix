@@ -406,6 +406,8 @@ export function GestureStudioView({
   const [dockOpen, setDockOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [expandedFullscreen, setExpandedFullscreen] = useState(false);
+  const activeFullscreen = expandedFullscreen || isFullscreen;
   const [refreshing, setRefreshing] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -490,18 +492,19 @@ export function GestureStudioView({
   );
 
   const handleToggleFullscreen = useCallback(async () => {
-    const el = viewportRef.current;
-    if (!el) return;
-    try {
-      if (!document.fullscreenElement) {
-        await el.requestFullscreen();
-      } else {
-        await document.exitFullscreen();
+    if (activeFullscreen) {
+      setExpandedFullscreen(false);
+      if (document.fullscreenElement) {
+        try {
+          await document.exitFullscreen();
+        } catch {
+          // Ignore fullscreen exit errors
+        }
       }
-    } catch {
-      // Ignore fullscreen denial in restricted iframes
+      return;
     }
-  }, []);
+    setExpandedFullscreen(true);
+  }, [activeFullscreen]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -511,12 +514,25 @@ export function GestureStudioView({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  useEffect(() => {
+    if (!activeFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [activeFullscreen]);
+
   // Keyboard fallback shortcuts (ignored while typing/adjusting inputs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       const key = e.key.toLowerCase();
+      if (key === 'escape' && expandedFullscreen) {
+        setExpandedFullscreen(false);
+        return;
+      }
       const activeHandle = mode === 'airwrite' ? airRef.current : studioRef.current;
       if (key === 'h') {
         setDockOpen((prev) => !prev);
@@ -538,7 +554,7 @@ export function GestureStudioView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode]);
+  }, [expandedFullscreen, mode]);
 
   const handleRunOcr = useCallback(async () => {
     const handle = airRef.current;
@@ -637,6 +653,7 @@ export function GestureStudioView({
                     type="button"
                     onClick={() => {
                       setMode(tab.id);
+                      setExpandedFullscreen(true);
                       studioSound.playSelect(studioSettings.enableSound);
                     }}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
@@ -659,8 +676,12 @@ export function GestureStudioView({
           {/* LEFT: Main Interactive 3D Viewport */}
           <section
             ref={viewportRef}
-            className="relative flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"
-            style={{ minHeight: isFullscreen ? '100vh' : '610px' }}
+            className={
+              activeFullscreen
+                ? 'fixed inset-0 z-50 flex h-dvh w-screen flex-col overflow-hidden bg-white'
+                : 'relative flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm'
+            }
+            style={activeFullscreen ? undefined : { minHeight: '610px' }}
           >
             {/* Compact viewport toolbar (above canvas, zero overlap) */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5">
@@ -909,17 +930,52 @@ export function GestureStudioView({
                 <button
                   type="button"
                   onClick={() => void handleToggleFullscreen()}
-                  className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
-                  title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen 3D canvas'}
-                  aria-label="Toggle fullscreen"
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold cursor-pointer ${
+                    activeFullscreen
+                      ? 'bg-slate-900 text-white hover:bg-slate-800'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:border-sky-400 hover:text-sky-700'
+                  }`}
+                  title={activeFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen workspace'}
+                  aria-label={activeFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
                 >
-                  {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  {activeFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  {activeFullscreen && <span className="hidden sm:inline">Exit</span>}
                 </button>
               </div>
             </div>
 
+            {activeFullscreen && (
+              <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/90 px-3 py-1.5">
+                {MODE_TABS.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = mode === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setMode(tab.id);
+                        studioSound.playSelect(studioSettings.enableSound);
+                      }}
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-sky-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-white hover:text-sky-700'
+                      }`}
+                    >
+                      <Icon className="h-3 w-3" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+                <span className="ml-auto hidden shrink-0 pl-2 font-mono text-[10px] text-slate-400 md:inline">
+                  Press Esc to exit
+                </span>
+              </div>
+            )}
+
             {/* Active Canvas: Live AR Air Writing OR 3D WebGL Canvas */}
-            <div className={`relative flex-1 ${isFullscreen ? 'h-full' : 'min-h-[460px]'}`}>
+            <div className={`relative flex-1 ${activeFullscreen ? 'min-h-0' : 'min-h-[460px]'}`}>
               {mode === 'airwrite' ? (
                 <AirWritingCanvas
                   ref={airRef}
@@ -1618,23 +1674,43 @@ export function GestureStudioView({
           </section>
 
           {/* RIGHT: Shared Webcam Preview, Two-Hand Status & Studio Settings */}
-          <aside className="flex flex-col gap-4">
+          <aside
+            className={
+              activeFullscreen
+                ? mode === 'airwrite'
+                  ? 'pointer-events-none fixed bottom-0 right-0 h-px w-px overflow-hidden opacity-0'
+                  : 'fixed bottom-24 right-3 z-[60] w-40 sm:bottom-20 sm:right-4 sm:w-52'
+                : 'flex flex-col gap-4'
+            }
+          >
             {/* Shared Live Webcam Preview Card */}
-            <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-              <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5">
-                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+            <section
+              className={`overflow-hidden border border-slate-200 bg-white ${
+                activeFullscreen ? 'rounded-xl shadow-2xl' : 'rounded-2xl shadow-sm'
+              }`}
+            >
+              <div
+                className={`flex items-center justify-between border-b border-slate-200 ${
+                  activeFullscreen ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
                   <span
                     className={`inline-block h-2 w-2 rounded-full ${
                       isRunning ? 'bg-emerald-500' : hasError ? 'bg-rose-500' : 'bg-slate-300'
                     }`}
                   />
-                  Live Webcam
+                  <span className={activeFullscreen ? 'text-[11px]' : ''}>
+                    {activeFullscreen ? 'Cam' : 'Live Webcam'}
+                  </span>
                 </div>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => void handleRefreshCameras()}
-                    className="rounded-lg border border-slate-200 p-1 text-slate-500 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
+                    className={`rounded-lg border border-slate-200 p-1 text-slate-500 hover:border-sky-400 hover:text-sky-700 cursor-pointer ${
+                      activeFullscreen ? 'hidden' : ''
+                    }`}
                     title="Refresh cameras"
                     aria-label="Refresh cameras"
                   >
@@ -1643,7 +1719,9 @@ export function GestureStudioView({
                   <button
                     type="button"
                     onClick={onFlipFacingMode}
-                    className="rounded-lg border border-slate-200 p-1 text-slate-500 hover:border-sky-400 hover:text-sky-700 cursor-pointer"
+                    className={`rounded-lg border border-slate-200 p-1 text-slate-500 hover:border-sky-400 hover:text-sky-700 cursor-pointer ${
+                      activeFullscreen ? 'hidden' : ''
+                    }`}
                     title="Switch front/rear camera"
                     aria-label="Flip camera"
                   >
@@ -1756,7 +1834,7 @@ export function GestureStudioView({
               </div>
 
               {/* Camera Selector */}
-              <div className="border-t border-slate-200 bg-slate-50/70 px-3 py-2">
+              <div className={`border-t border-slate-200 bg-slate-50/70 px-3 py-2 ${activeFullscreen ? 'hidden' : ''}`}>
                 <select
                   value={selectedDeviceId}
                   onChange={(e) => onSelectCamera(e.target.value)}
@@ -1783,7 +1861,7 @@ export function GestureStudioView({
             </section>
 
             {/* Two-Hand Tracking Status */}
-            <section className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm space-y-3">
+            <section className={`rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm space-y-3 ${activeFullscreen ? 'hidden' : ''}`}>
               <div className="flex items-center justify-between">
                 <h2 className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-600">
                   <Hand className="h-3.5 w-3.5 text-sky-600" />
@@ -1886,7 +1964,7 @@ export function GestureStudioView({
             </section>
 
             {/* Collapsible Gesture & Performance Settings */}
-            <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <section className={`overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm ${activeFullscreen ? 'hidden' : ''}`}>
               <button
                 type="button"
                 onClick={() => setSettingsOpen((prev) => !prev)}

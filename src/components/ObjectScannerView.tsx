@@ -8,6 +8,8 @@ import {
   History,
   ImagePlus,
   Loader2,
+  Maximize2,
+  Minimize2,
   MonitorUp,
   RefreshCw,
   ScanEye,
@@ -194,6 +196,7 @@ export function ObjectScannerView({
   const [refreshing, setRefreshing] = useState(false);
   const [copiedHex, setCopiedHex] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [scannerFullscreen, setScannerFullscreen] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
@@ -415,11 +418,25 @@ export function ObjectScannerView({
     return () => window.clearInterval(interval);
   }, [autoScan, captureAndIdentify, engineMode, isRunning]);
 
-  // Space shortcut to scan quickly
+  // Lock body scroll while scanner is fullscreen
+  useEffect(() => {
+    if (!scannerFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [scannerFullscreen]);
+
+  // Space shortcut to scan quickly; Escape to exit fullscreen
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (e.key === 'Escape' && scannerFullscreen) {
+        setScannerFullscreen(false);
+        return;
+      }
       if (e.code === 'Space' && isRunning && !scanning) {
         e.preventDefault();
         void captureAndIdentify();
@@ -427,7 +444,17 @@ export function ObjectScannerView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [captureAndIdentify, isRunning, scanning]);
+  }, [captureAndIdentify, isRunning, scannerFullscreen, scanning]);
+
+  const handleStartCameraFs = useCallback(() => {
+    setScannerFullscreen(true);
+    onStartCamera();
+  }, [onStartCamera]);
+
+  const handleStartWindowFs = useCallback(() => {
+    setScannerFullscreen(true);
+    onStartWindowCapture();
+  }, [onStartWindowCapture]);
 
   // Stop speech when leaving view
   useEffect(() => {
@@ -602,16 +629,43 @@ export function ObjectScannerView({
         {/* Main grid */}
         <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.85fr)]">
           {/* LEFT: Camera Scanner Stage */}
-          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <section
+            className={
+              scannerFullscreen
+                ? 'fixed inset-0 z-50 flex h-dvh w-screen flex-col overflow-hidden bg-slate-950'
+                : 'overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm'
+            }
+          >
             {/* Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 ${
+                scannerFullscreen
+                  ? 'border-white/10 bg-slate-950/95 text-white'
+                  : 'border-slate-200 bg-white text-slate-900'
+              }`}
+            >
+              <div
+                className={`flex items-center gap-2 text-xs font-semibold ${
+                  scannerFullscreen ? 'text-white' : 'text-slate-900'
+                }`}
+              >
                 <span
                   className={`inline-block h-2 w-2 rounded-full ${
-                    isRunning ? 'bg-emerald-500' : hasError ? 'bg-rose-500' : 'bg-slate-300'
+                    isRunning ? 'bg-emerald-500' : hasError ? 'bg-rose-500' : 'bg-slate-400'
                   }`}
                 />
                 <span>{isRunning ? (sourceType === 'window' ? 'Window Feed' : cameraLabel || 'Live Camera') : 'Camera Ready'}</span>
+                {scannerFullscreen && (
+                  <span
+                    className={`hidden sm:inline rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      engineMode === 'offline'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-violet-500/25 text-violet-200'
+                    }`}
+                  >
+                    {engineMode === 'offline' ? 'Offline' : 'Cloud AI'}
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -656,6 +710,7 @@ export function ObjectScannerView({
                     onClick={() => {
                       setAutoScan(false);
                       setDetectedBoxes([]);
+                      setScannerFullscreen(false);
                       onStopCamera();
                     }}
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
@@ -666,20 +721,41 @@ export function ObjectScannerView({
                 ) : (
                   <button
                     type="button"
-                    onClick={onStartCamera}
+                    onClick={handleStartCameraFs}
                     className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
                   >
                     <Camera className="h-3.5 w-3.5" />
                     Start
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => setScannerFullscreen((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold cursor-pointer ${
+                    scannerFullscreen
+                      ? 'bg-white/15 text-white hover:bg-white/25'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:border-sky-400 hover:text-sky-700'
+                  }`}
+                  title={scannerFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen scanner'}
+                  aria-label={scannerFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                >
+                  {scannerFullscreen ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                  {scannerFullscreen && <span className="hidden sm:inline">Exit</span>}
+                </button>
               </div>
             </div>
 
             {/* Viewport */}
             <div
               ref={viewportRef}
-              className="relative aspect-[4/3] w-full overflow-hidden bg-slate-950"
+              className={`relative w-full overflow-hidden bg-slate-950 ${
+                scannerFullscreen ? 'flex-1 min-h-0' : 'aspect-[4/3]'
+              }`}
             >
               <video
                 ref={handleVideoRef}
@@ -809,7 +885,7 @@ export function ObjectScannerView({
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
                     <button
                       type="button"
-                      onClick={onStartCamera}
+                      onClick={handleStartCameraFs}
                       className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-sky-700 cursor-pointer"
                     >
                       <Camera className="h-4 w-4" />
@@ -817,7 +893,7 @@ export function ObjectScannerView({
                     </button>
                     <button
                       type="button"
-                      onClick={onStartWindowCapture}
+                      onClick={handleStartWindowFs}
                       className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-800 hover:border-sky-500 cursor-pointer"
                     >
                       <MonitorUp className="h-4 w-4 text-sky-600" />
@@ -845,7 +921,7 @@ export function ObjectScannerView({
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={onStartCamera}
+                      onClick={handleStartCameraFs}
                       className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
                     >
                       Retry Camera
@@ -872,8 +948,67 @@ export function ObjectScannerView({
               )}
             </div>
 
+            {/* Compact docked Detection Result inside fullscreen mode */}
+            {scannerFullscreen && (result || scanError) && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/10 bg-slate-900/95 px-4 py-2.5 text-white">
+                {scanError && !result ? (
+                  <p className="text-xs text-rose-300">{scanError}</p>
+                ) : result ? (
+                  <div className="flex flex-wrap items-center gap-3 min-w-0">
+                    <span
+                      className="h-8 w-8 shrink-0 rounded-lg border border-white/30"
+                      style={{ backgroundColor: result.primaryColorHex }}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                          {result.objectName}
+                        </span>
+                        {result.objectNameBengali && (
+                          <span className="text-xs font-medium text-sky-300 truncate">
+                            {result.objectNameBengali}
+                          </span>
+                        )}
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            result.source === 'offline'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-violet-500/25 text-violet-200'
+                          }`}
+                        >
+                          {result.source === 'offline' ? 'Offline' : 'Cloud AI'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        {result.primaryColorName}{' '}
+                        <span className="font-mono uppercase text-slate-400">{result.primaryColorHex}</span>
+                        {result.material ? ` · ${result.material}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+
+                {result && (
+                  <button
+                    type="button"
+                    onClick={() => speakResult(result, language)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20 cursor-pointer"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    Speak
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Scanner Action Footer */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/90 px-4 py-3">
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3 ${
+                scannerFullscreen
+                  ? 'border-white/10 bg-slate-950/95'
+                  : 'border-slate-200 bg-slate-50/90'
+              }`}
+            >
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"

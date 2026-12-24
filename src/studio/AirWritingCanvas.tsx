@@ -17,6 +17,7 @@ import type {
   StudioSettings,
 } from '../types/studio';
 import { airOcrService, type AirOcrResult } from './airOcrService';
+import { OneEuroFilter2D } from './oneEuroFilter';
 import { recognizeAndSnapShape } from './shapeRecognizer';
 import { studioSound } from './soundEffects';
 
@@ -825,7 +826,9 @@ export const AirWritingCanvas = forwardRef<AirWritingHandle, AirWritingCanvasPro
         };
       };
 
-      // Hand tracking smoothing & state machine
+      // Hand tracking adaptive One-Euro smoothing & state machine
+      const tipFilter = new OneEuroFilter2D(1.5, 0.24);
+      const palmFilter = new OneEuroFilter2D(1.8, 0.14);
       let smoothTipX = 0.5;
       let smoothTipY = 0.5;
       let smoothPalmX = 0.5;
@@ -1247,15 +1250,12 @@ export const AirWritingCanvas = forwardRef<AirWritingHandle, AirWritingCanvasPro
               onLineWidthRef.current(targetW);
             }
 
-            if (!hasTip) {
-              smoothTipX = rTip.x;
-              smoothTipY = rTip.y;
-              hasTip = true;
-            } else {
-              const alpha = 1 - Math.exp(-20 * dt);
-              smoothTipX += (rTip.x - smoothTipX) * alpha;
-              smoothTipY += (rTip.y - smoothTipY) * alpha;
-            }
+            const minCut = 1.0 + (1 - cfg.gestureSmoothing) * 1.4;
+            tipFilter.setParams(minCut, 0.26);
+            const filteredTip = tipFilter.filter(rTip.x, rTip.y, nowMs);
+            smoothTipX = filteredTip.x;
+            smoothTipY = filteredTip.y;
+            hasTip = true;
             handModeState = 'DRAW';
             currentGesture = 'point';
             lastDrawSeenMs = nowMs;
@@ -1335,22 +1335,15 @@ export const AirWritingCanvas = forwardRef<AirWritingHandle, AirWritingCanvasPro
           const rawTip = mapVideoPoint(primary.indexTip.x, primary.indexTip.y);
           const rawPalm = mapVideoPoint(primary.palmCenter.x, primary.palmCenter.y);
 
-          const baseRate = 6 + (1 - cfg.gestureSmoothing) * 26;
-          if (!hasTip) {
-            smoothTipX = rawTip.x;
-            smoothTipY = rawTip.y;
-            smoothPalmX = rawPalm.x;
-            smoothPalmY = rawPalm.y;
-            hasTip = true;
-          } else {
-            const speed = Math.hypot(rawTip.x - smoothTipX, rawTip.y - smoothTipY) / dt;
-            const tipAlpha = Math.min(0.95, Math.max(0.18, 1 - Math.exp(-(baseRate + speed * 8.5) * dt)));
-            const palmAlpha = 1 - Math.exp(-16 * dt);
-            smoothTipX += (rawTip.x - smoothTipX) * tipAlpha;
-            smoothTipY += (rawTip.y - smoothTipY) * tipAlpha;
-            smoothPalmX += (rawPalm.x - smoothPalmX) * palmAlpha;
-            smoothPalmY += (rawPalm.y - smoothPalmY) * palmAlpha;
-          }
+          const minCut = 1.0 + (1 - cfg.gestureSmoothing) * 1.4;
+          tipFilter.setParams(minCut, 0.26);
+          const filteredTip = tipFilter.filter(rawTip.x, rawTip.y, nowMs);
+          const filteredPalm = palmFilter.filter(rawPalm.x, rawPalm.y, nowMs);
+          smoothTipX = filteredTip.x;
+          smoothTipY = filteredTip.y;
+          smoothPalmX = filteredPalm.x;
+          smoothPalmY = filteredPalm.y;
+          hasTip = true;
 
           const classified = classifyAirGesture(primary, pinchState[primary.label]);
           currentGesture = classified.studioGesture;
@@ -1464,6 +1457,8 @@ export const AirWritingCanvas = forwardRef<AirWritingHandle, AirWritingCanvasPro
           }
         } else {
           hasTip = false;
+          tipFilter.reset();
+          palmFilter.reset();
           primaryHandLabel = null;
           prevTwoDist = null;
           prevTwoMidX = null;

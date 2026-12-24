@@ -1,4 +1,4 @@
-import { Camera, Heart, Play, RotateCcw, Swords, Timer, Trophy } from 'lucide-react';
+import { Camera, Heart, Play, RotateCcw, Swords, Timer, Trophy, Volume2, VolumeX } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -128,7 +128,15 @@ export function AirSlashCanvas({
   const [lives, setLives] = useState(3);
   const [timeLeft, setTimeLeft] = useState(60);
   const [combo, setCombo] = useState(0);
+  const [bestCombo, setBestCombo] = useState(() => {
+    try {
+      return Number(window.localStorage.getItem('kinetix_slash_bestcombo_v1') || '0') || 0;
+    } catch {
+      return 0;
+    }
+  });
   const [arBg, setArBg] = useState(true);
+  const [sfxMuted, setSfxMuted] = useState(false);
 
   const phaseRef = useRef(phase);
   const gameModeRef = useRef(gameMode);
@@ -137,6 +145,7 @@ export function AirSlashCanvas({
   const livesRef = useRef(lives);
   const timeLeftRef = useRef(timeLeft);
   const arBgRef = useRef(arBg);
+  const sfxMutedRef = useRef(sfxMuted);
   const mirrorRef = useRef(mirrorCamera);
   const settingsRef = useRef(settings);
 
@@ -147,6 +156,7 @@ export function AirSlashCanvas({
   livesRef.current = lives;
   timeLeftRef.current = timeLeft;
   arBgRef.current = arBg;
+  sfxMutedRef.current = sfxMuted;
   mirrorRef.current = mirrorCamera;
   settingsRef.current = settings;
 
@@ -159,6 +169,7 @@ export function AirSlashCanvas({
   const slowMoUntilRef = useRef(0);
   const comboRef = useRef({ count: 0, lastSliceAt: 0 });
   const shakeRef = useRef(0);
+  const flashRef = useRef<{ color: string; alpha: number }>({ color: '#ef4444', alpha: 0 });
 
   // Separate One-Euro smoothed blades for Left, Right, and Mouse
   const bladeTrailsRef = useRef<Record<string, BladePoint[]>>({
@@ -417,8 +428,9 @@ export function AirSlashCanvas({
           if (wasSliced) {
             orbsRef.current.splice(i, 1);
             if (orb.kind === 'bomb') {
-              if (settingsRef.current.enableSound) airAudioSynth.playBomb();
+              if (settingsRef.current.enableSound && !sfxMutedRef.current) airAudioSynth.playBomb();
               shakeRef.current = 18;
+              flashRef.current = { color: '#ef4444', alpha: 0.42 };
               comboRef.current = { count: 0, lastSliceAt: 0 };
               setCombo(0);
               popupsRef.current.push({
@@ -464,6 +476,17 @@ export function AirSlashCanvas({
             comboRef.current.lastSliceAt = now;
             const c = comboRef.current.count;
             setCombo(c);
+            setBestCombo((prev) => {
+              if (c > prev) {
+                try {
+                  window.localStorage.setItem('kinetix_slash_bestcombo_v1', String(c));
+                } catch {
+                  // ignore
+                }
+                return c;
+              }
+              return prev;
+            });
 
             const mult = c >= 5 ? 3 : c >= 3 ? 2 : 1;
             const gained = orb.points * mult;
@@ -473,6 +496,7 @@ export function AirSlashCanvas({
 
             if (orb.kind === 'slow') {
               slowMoUntilRef.current = now + 4000;
+              flashRef.current = { color: '#10b981', alpha: 0.25 };
               popupsRef.current.push({
                 x: orb.x,
                 y: orb.y - 24,
@@ -483,7 +507,7 @@ export function AirSlashCanvas({
               });
             }
 
-            if (settingsRef.current.enableSound) {
+            if (settingsRef.current.enableSound && !sfxMutedRef.current) {
               airAudioSynth.playSlashSlice(c);
             }
 
@@ -685,6 +709,15 @@ export function AirSlashCanvas({
         ctx.restore();
       }
 
+      if (flashRef.current.alpha > 0.01) {
+        ctx.save();
+        ctx.fillStyle = flashRef.current.color;
+        ctx.globalAlpha = flashRef.current.alpha;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+        flashRef.current.alpha *= 0.86;
+      }
+
       ctx.restore();
 
       if (now - lastTelemetryPush > 150) {
@@ -754,7 +787,20 @@ export function AirSlashCanvas({
           <div className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-slate-950/80 px-3 py-1.5 text-xs font-semibold text-amber-300 backdrop-blur-xs">
             <Trophy className="h-3.5 w-3.5" />
             <span className="font-mono tabular-nums">{highScore}</span>
+            {bestCombo >= 3 && (
+              <span className="ml-1 text-[10px] text-fuchsia-300">· Best {bestCombo}x</span>
+            )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setSfxMuted((m) => !m)}
+            className="pointer-events-auto rounded-xl border border-white/15 bg-slate-950/80 p-1.5 text-white hover:bg-white/15 cursor-pointer"
+            title={sfxMuted ? 'Unmute game SFX' : 'Mute game SFX'}
+            aria-label="Toggle game sound"
+          >
+            {sfxMuted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4 text-emerald-400" />}
+          </button>
 
           {combo >= 2 && (
             <div className="rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-3 py-1 text-xs font-extrabold text-white shadow-lg">

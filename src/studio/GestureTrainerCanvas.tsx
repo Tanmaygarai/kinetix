@@ -80,6 +80,8 @@ export function GestureTrainerCanvas({
   const [presets, setPresets] = useState<CustomGesturePreset[]>(() => loadCustomGestures());
   const [scores, setScores] = useState<Record<string, number>>({});
   const [wristDeg, setWristDeg] = useState(0);
+  const [fingerStates, setFingerStates] = useState<boolean[]>([false, false, false, false, false]);
+  const [posesOpenMobile, setPosesOpenMobile] = useState(false);
   const [lastSwipe, setLastSwipe] = useState<AirSwipeDirection | null>(null);
   const [newName, setNewName] = useState('');
   const [newAction, setNewAction] = useState<CustomGestureAction>('chime');
@@ -337,6 +339,17 @@ export function GestureTrainerCanvas({
         lastUiPush = now;
         setWristDeg(twist);
         setScores(nextScores);
+        if (primaryHand) {
+          setFingerStates([
+            primaryHand.fingers.thumb,
+            primaryHand.fingers.index,
+            primaryHand.fingers.middle,
+            primaryHand.fingers.ring,
+            primaryHand.fingers.pinky,
+          ]);
+        } else {
+          setFingerStates([false, false, false, false, false]);
+        }
 
         const left = hands.find((x) => x.label === 'Left');
         const right = hands.find((x) => x.label === 'Right');
@@ -408,6 +421,30 @@ export function GestureTrainerCanvas({
           {lastSwipe ? `SWIPE ${lastSwipe.toUpperCase()}` : 'Swipe Ready'}
         </div>
 
+        {/* Live 5-finger open/closed indicator */}
+        <div className="hidden md:inline-flex items-center gap-1 rounded-xl border border-white/15 bg-slate-950/80 px-2.5 py-1.5 text-[10px] font-mono font-bold text-white backdrop-blur-xs">
+          {['T', 'I', 'M', 'R', 'P'].map((lbl, idx) => (
+            <span
+              key={lbl}
+              className={`rounded px-1.5 py-0.5 ${
+                fingerStates[idx] ? 'bg-sky-500 text-white' : 'bg-white/10 text-slate-400'
+              }`}
+            >
+              {lbl}
+            </span>
+          ))}
+        </div>
+
+        {/* Mobile toggle button for Saved Poses drawer */}
+        <button
+          type="button"
+          onClick={() => setPosesOpenMobile((v) => !v)}
+          className="pointer-events-auto inline-flex sm:hidden items-center gap-1 rounded-xl border border-white/20 bg-slate-950/85 px-2.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+        >
+          <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+          Poses ({presets.length})
+        </button>
+
         {!cameraActive && (
           <button
             type="button"
@@ -445,8 +482,12 @@ export function GestureTrainerCanvas({
         </div>
       )}
 
-      {/* Saved Poses Overlay Panel (right side on desktop, stacked cleanly) */}
-      <div className="absolute right-3 top-14 bottom-24 hidden w-64 flex-col gap-2 overflow-y-auto rounded-2xl border border-white/15 bg-slate-950/80 p-3 text-white backdrop-blur-sm sm:flex">
+      {/* Saved Poses Overlay Panel (right side on desktop, toggleable drawer on mobile) */}
+      <div
+        className={`absolute right-3 top-14 bottom-24 w-64 flex-col gap-2 overflow-y-auto rounded-2xl border border-white/15 bg-slate-950/85 p-3 text-white backdrop-blur-sm ${
+          posesOpenMobile ? 'flex z-20' : 'hidden sm:flex'
+        }`}
+      >
         <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-slate-300">
           <span className="inline-flex items-center gap-1.5">
             <Sparkles className="h-3.5 w-3.5 text-violet-400" />

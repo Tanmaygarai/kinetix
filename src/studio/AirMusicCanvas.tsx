@@ -147,7 +147,9 @@ export function AirMusicCanvas({
   const [muted, setMuted] = useState(false);
   const [metronomeOn, setMetronomeOn] = useState(false);
   const [bpm, setBpm] = useState(110);
-  const [lastPlayed, setLastPlayed] = useState<string>('Touch keys or wave 10 fingers');
+  const [groove, setGroove] = useState<'off' | 'lofi' | 'hiphop' | 'house'>('off');
+  const [lastPlayed, setLastPlayed] = useState<string>('Touch keys, use A-L keyboard, or wave 10 fingers');
+  const recentNotesRef = useRef<Array<{ label: string; t: number }>>([]);
 
   const instrumentRef = useRef(instrument);
   const voiceRef = useRef(voice);
@@ -175,22 +177,38 @@ export function AirMusicCanvas({
   const ripplesRef = useRef<HitRipple[]>([]);
   const beatFlashRef = useRef<number>(0);
 
-  // Optional BPM metronome
+  // Optional BPM metronome & 8-step Groove Loop Sequencer
   useEffect(() => {
-    if (!metronomeOn) return;
+    if (!metronomeOn && groove === 'off') return;
     let step = 0;
-    const ms = Math.max(250, Math.round((60 / bpm) * 1000));
+    const stepMs = Math.max(115, Math.round((60 / bpm / 2) * 1000)); // 8th-note grid
+
+    const PATTERNS: Record<'lofi' | 'hiphop' | 'house', Array<DrumId[]>> = {
+      lofi: [['kick', 'hihat'], [], ['hihat'], ['snare'], ['hihat'], ['kick'], ['hihat'], ['snare']],
+      hiphop: [['kick', 'hihat'], ['hihat'], ['snare', 'hihat'], ['hihat'], ['kick', 'hihat'], ['kick', 'hihat'], ['snare', 'clap'], ['hihat']],
+      house: [['kick'], ['hihat'], ['kick', 'clap'], ['hihat'], ['kick'], ['hihat'], ['kick', 'clap'], ['crash']],
+    };
+
     const tick = () => {
-      if (!mutedRef.current) {
-        airAudioSynth.playMetronomeTick(step % 4 === 0);
+      const idx = step % 8;
+      if (groove !== 'off') {
+        const hits = PATTERNS[groove][idx];
+        if (!mutedRef.current) {
+          for (const d of hits) airAudioSynth.playDrum(d);
+        }
+        if (idx % 2 === 0) beatFlashRef.current = idx === 0 ? 1 : 0.45;
+      } else if (metronomeOn && idx % 2 === 0) {
+        if (!mutedRef.current) {
+          airAudioSynth.playMetronomeTick(idx === 0);
+        }
+        beatFlashRef.current = idx === 0 ? 1 : 0.55;
       }
-      beatFlashRef.current = step % 4 === 0 ? 1 : 0.55;
       step++;
     };
     tick();
-    const id = window.setInterval(tick, ms);
+    const id = window.setInterval(tick, stepMs);
     return () => window.clearInterval(id);
-  }, [bpm, metronomeOn]);
+  }, [bpm, groove, metronomeOn]);
 
   const computePianoRects = useCallback((w: number, h: number) => {
     const padX = Math.max(12, Math.min(40, w * 0.03));
@@ -274,7 +292,12 @@ export function AirMusicCanvas({
         if (!mutedRef.current) {
           airAudioSynth.playNote(midi, voiceRef.current, velocity);
         }
-        setLastPlayed(`Note: ${label}`);
+        recentNotesRef.current.push({ label: key.label, t: now });
+        recentNotesRef.current = recentNotesRef.current.filter((n) => now - n.t < 420);
+        const uniqueChord = Array.from(new Set(recentNotesRef.current.map((n) => n.label)));
+        setLastPlayed(
+          uniqueChord.length >= 2 ? `Chord: ${uniqueChord.join(' · ')}` : `Note: ${label}`
+        );
         particlesRef.current.push({
           x,
           y: Math.min(y, h - 180),
@@ -346,6 +369,36 @@ export function AirMusicCanvas({
     },
     [hitTestPoint, triggerHit]
   );
+
+  // Keyboard playback shortcuts (A-L white keys, W/E/T/Y/U sharps, 1-8 drums)
+  useEffect(() => {
+    const keyMap: Record<string, string> = {
+      a: 'w-0-0', w: 'b-0-0', s: 'w-0-1', e: 'b-0-1', d: 'w-0-2',
+      f: 'w-0-3', t: 'b-0-3', g: 'w-0-4', y: 'b-0-4', h: 'w-0-5',
+      u: 'b-0-5', j: 'w-0-6', k: 'w-1-0', o: 'b-1-0', l: 'w-1-1',
+      p: 'b-1-1', ';': 'w-1-2', "'": 'w-1-3',
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      const k = e.key.toLowerCase();
+      const c = canvasRef.current;
+      const w = c?.clientWidth || 800;
+      const h = c?.clientHeight || 500;
+      if (k >= '1' && k <= '8' && instrumentRef.current === 'drums') {
+        const pad = DRUM_PADS[Number(k) - 1];
+        if (pad) triggerHit(pad.id, w * 0.5, h * 0.55, w, h, 0.9);
+        return;
+      }
+      const keyId = keyMap[k];
+      if (keyId && instrumentRef.current === 'piano') {
+        triggerHit(keyId, w * 0.5, h * 0.65, w, h, 0.85);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [triggerHit]);
 
   // Main render & 10-finger tracking loop
   useEffect(() => {
@@ -772,6 +825,23 @@ export function AirMusicCanvas({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Groove Loop Selector */}
+          <select
+            value={groove}
+            onChange={(e) => setGroove(e.target.value as 'off' | 'lofi' | 'hiphop' | 'house')}
+            aria-label="Background drum groove"
+            className={`rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+              groove !== 'off'
+                ? 'border-fuchsia-400/60 bg-fuchsia-600/30 text-fuchsia-100'
+                : 'border-white/15 bg-slate-900 text-white'
+            }`}
+          >
+            <option value="off">Beat: Off</option>
+            <option value="lofi">Lo-Fi</option>
+            <option value="hiphop">Hip-Hop</option>
+            <option value="house">House</option>
+          </select>
+
           {/* Metronome */}
           <button
             type="button"

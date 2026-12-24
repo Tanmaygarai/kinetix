@@ -1,8 +1,12 @@
 /**
- * Fast, indoor-light-friendly dual Color-Tip Stick Tracker (V3).
- * - Tolerates low indoor saturation & fast swinging motion blur.
- * - Uses small palm-core exclusion zones (never deletes a pen tip held in hand).
- * - Supports live debug overlay so users can immediately see matched tip pixels.
+ * Dual Physical Stick / Pen-Tip Tracking Engine (V4).
+ *
+ * Provides TWO real-time engines:
+ * 1. MotionTipTracker ("Any Stick"): zero-calibration tracking for ANY 2 physical sticks,
+ *    wooden sticks, pens, pencils, chopsticks, or drumsticks using fast running-background
+ *    subtraction (160x120) + hand-grip exclusion to lock onto the FAR TIP of each stick.
+ * 2. ColorStickTracker ("Color Tip"): sharp 256x192 HSV + luma tracker with dark/white/skin
+ *    calibration support, same-color dual-stick splitting, and contrast-weighted sampling.
  */
 
 export interface HsvColor {
@@ -19,6 +23,8 @@ export interface StickProfile {
   hueTol: number;
   minSat: number;
   minVal: number;
+  /** True once user explicitly sampled this color from the camera. */
+  calibrated?: boolean;
 }
 
 export interface TrackedStickTip {
@@ -41,33 +47,44 @@ export interface HandExcludeZone {
   r: number;
 }
 
+export interface HandAnchorInfo {
+  label: string;
+  /** Normalized 0..1 raw video coordinates (unmirrored). */
+  palmX: number;
+  palmY: number;
+  palmRadius: number;
+  /** All raw landmark circles to suppress around the hand body itself. */
+  excludeCircles: HandExcludeZone[];
+}
+
 export interface StickDebugPixel {
   x: number; // normalized 0..1 screen coords
   y: number;
   id: 'S1' | 'S2';
 }
 
-const STORAGE_KEY = 'kinetix_stick_profiles_v3';
+const STORAGE_KEY = 'kinetix_stick_profiles_v4';
 
-// High-contrast, skin-free default colors (Neon Green & Bright Blue)
 export const DEFAULT_STICK_PROFILES: [StickProfile, StickProfile] = [
   {
     id: 'S1',
     label: 'Stick 1',
     hex: '#22c55e',
     hsv: { h: 132, s: 0.58, v: 0.65 },
-    hueTol: 26,
-    minSat: 0.28,
-    minVal: 0.24,
+    hueTol: 28,
+    minSat: 0.25,
+    minVal: 0.2,
+    calibrated: false,
   },
   {
     id: 'S2',
     label: 'Stick 2',
     hex: '#3b82f6',
     hsv: { h: 212, s: 0.62, v: 0.7 },
-    hueTol: 26,
-    minSat: 0.28,
-    minVal: 0.24,
+    hueTol: 28,
+    minSat: 0.25,
+    minVal: 0.2,
+    calibrated: false,
   },
 ];
 
@@ -132,6 +149,28 @@ export function saveStickProfiles(profiles: [StickProfile, StickProfile]): void 
   }
 }
 
+function mapVideoNormToScreenNorm(
+  nxVideo: number,
+  nyVideo: number,
+  vw: number,
+  vh: number,
+  containerW: number,
+  containerH: number,
+  mirrored: boolean
+): { x: number; y: number } {
+  const scale = Math.max(containerW / vw, containerH / vh);
+  const dw = vw * scale;
+  const dh = vh * scale;
+  const dx = (containerW - dw) / 2;
+  const dy = (containerH - dh) / 2;
+  const sx = dx + nxVideo * vw * scale;
+  const sy = dy + nyVideo * vh * scale;
+  const nxRaw = sx / containerW;
+  const nx = mirrored ? 1 - nxRaw : nxRaw;
+  const ny = sy / containerH;
+  return { x: Math.max(0, Math.min(1, nx)), y: Math.max(0, Math.min(1, ny)) };
+}
+
 interface BlobCandidate {
   cx: number;
   cy: number;
@@ -142,8 +181,9 @@ interface BlobCandidate {
 export class ColorStickTracker {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D | null;
-  private w = 128;
-  private h = 96;
+  // 256x192 (4x sharper than 128x96 so thin pens/sticks stay crisp & detectable)
+  private w = 256;
+  private h = 192;
   private mask: Uint8Array;
   private visited: Uint8Array;
   private queue: Int32Array;
@@ -160,7 +200,9 @@ export class ColorStickTracker {
   }
 
   /**
-   * Samples a 5x5 patch at normalized screen coords (nx, ny) aligned with object-cover framing.
+   * Samples a 3x3 patch on the crisp 256x192 buffer aligned with object-cover framing.
+   * Picks the center pixel weighted toward the most saturated/contrasting pixel so thin
+   * pens do not blend into background wall colors.
    */
   sampleColorAt(
     video: HTMLVideoElement,
@@ -191,40 +233,61 @@ export class ColorStickTracker {
     const sx = Math.round((srcX / vw) * (this.w - 1));
     const sy = Math.round((srcY / vh) * (this.h - 1));
 
-    const rx = Math.max(0, sx - 2);
-    const ry = Math.max(0, sy - 2);
-    const rw = Math.min(5, this.w - rx);
-    const rh = Math.min(5, this.h - ry);
+    const rx = Math.max(0, sx - 1);
+    const ry = Math.max(0, sy - 1);
+    const rw = Math.min(3, this.w - rx);
+    const rh = Math.min(3, this.h - ry);
     const d = this.ctx.getImageData(rx, ry, rw, rh).data;
 
-    let rSum = 0;
-    let gSum = 0;
-    let bSum = 0;
-    let count = 0;
+    // Average luminance of patch to detect dark/bright tips cleanly
+    let avgR = 0;
+    let avgG = 0;
+    let avgB = 0;
+    let bestR = 0;
+    let bestG = 0;
+    let bestB = 0;
+    let bestSat = -1;
+    const count = rw * rh;
+
     for (let i = 0; i < d.length; i += 4) {
-      rSum += d[i];
-      gSum += d[i + 1];
-      bSum += d[i + 2];
-      count++;
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      avgR += r;
+      avgG += g;
+      avgB += b;
+      const hsv = rgbToHsv(r, g, b);
+      if (hsv.s > bestSat) {
+        bestSat = hsv.s;
+        bestR = r;
+        bestG = g;
+        bestB = b;
+      }
     }
+
     if (count === 0) return null;
-    const r = rSum / count;
-    const g = gSum / count;
-    const b = bSum / count;
+    avgR /= count;
+    avgG /= count;
+    avgB /= count;
+
+    // If the patch contains a clearly colored pen tip, snap to it; otherwise keep patch average (white/black/silver)
+    const r = bestSat >= 0.3 ? bestR : avgR;
+    const g = bestSat >= 0.3 ? bestG : avgG;
+    const b = bestSat >= 0.3 ? bestB : avgB;
     return { hsv: rgbToHsv(r, g, b), hex: rgbToHex(r, g, b) };
   }
 
-  private findBestBlob(
+  private findTopBlobs(
     data: Uint8ClampedArray,
     profile: StickProfile,
     toleranceScale: number,
     ignoreSkin: boolean,
     excludeHands: HandExcludeZone[],
-    avoidNorm: { x: number; y: number } | undefined,
     collectDebugId: 'S1' | 'S2' | null,
     debugOut: StickDebugPixel[],
-    mapToScreenNorm: (nxV: number, nyV: number) => { x: number; y: number }
-  ): BlobCandidate | null {
+    mapToScreenNorm: (nxV: number, nyV: number) => { x: number; y: number },
+    maxCount: number
+  ): BlobCandidate[] {
     const W = this.w;
     const H = this.h;
     const mask = this.mask;
@@ -232,12 +295,16 @@ export class ColorStickTracker {
     mask.fill(0);
     visited.fill(0);
 
-    const effTol = Math.max(12, Math.min(50, profile.hueTol * toleranceScale));
-    const isGrayishTarget = profile.hsv.s < 0.22;
-    const effMinSat = isGrayishTarget
+    const effTol = Math.max(12, Math.min(54, profile.hueTol * toleranceScale));
+    const isDarkTarget = profile.hsv.v < 0.28;
+    const isWhiteOrGrayTarget = !isDarkTarget && profile.hsv.s < 0.22;
+    const effMinSat =
+      isWhiteOrGrayTarget || isDarkTarget
+        ? 0
+        : Math.max(0.14, Math.min(0.68, profile.minSat / Math.sqrt(toleranceScale)));
+    const effMinVal = isDarkTarget
       ? 0
-      : Math.max(0.14, Math.min(0.68, profile.minSat / Math.sqrt(toleranceScale)));
-    const effMinVal = Math.max(0.14, Math.min(0.65, profile.minVal / Math.sqrt(toleranceScale)));
+      : Math.max(0.14, Math.min(0.65, profile.minVal / Math.sqrt(toleranceScale)));
 
     for (let y = 0; y < H; y++) {
       const ny = y / H;
@@ -248,7 +315,6 @@ export class ColorStickTracker {
         let inHand = false;
         for (let hIdx = 0; hIdx < excludeHands.length; hIdx++) {
           const hz = excludeHands[hIdx];
-          // Square-normalized aspect check matching real pixel shape
           if (Math.hypot((nx - hz.cx) * 1.33, ny - hz.cy) <= hz.r) {
             inHand = true;
             break;
@@ -259,30 +325,34 @@ export class ColorStickTracker {
         const idx = rowBase + x;
         const p = idx * 4;
         const hsv = rgbToHsv(data[p], data[p + 1], data[p + 2]);
-        if (hsv.v < effMinVal) continue;
 
-        if (isGrayishTarget) {
-          // Allow bright white/silver pen tips or flashlights
-          if (hsv.s > 0.28 || Math.abs(hsv.v - profile.hsv.v) > 0.26 * toleranceScale) continue;
+        if (isDarkTarget) {
+          // Track black/very dark markers or pens
+          const maxV = Math.min(0.45, Math.max(0.16, profile.hsv.v + 0.14 * toleranceScale));
+          if (hsv.v > maxV) continue;
+        } else if (isWhiteOrGrayTarget) {
+          // Track white/silver tips or phone flashlights
+          if (hsv.v < effMinVal) continue;
+          if (hsv.s > Math.min(0.4, 0.26 * toleranceScale)) continue;
+          if (Math.abs(hsv.v - profile.hsv.v) > 0.28 * toleranceScale) continue;
         } else {
-          if (hsv.s < effMinSat) continue;
+          if (hsv.v < effMinVal || hsv.s < effMinSat) continue;
           if (ignoreSkin && isLikelySkin(hsv)) continue;
           if (hueDistance(hsv.h, profile.hsv.h) > effTol) continue;
         }
 
         mask[idx] = 1;
-        if (collectDebugId && (x % 2 === 0 && y % 2 === 0) && debugOut.length < 220) {
+        if (collectDebugId && x % 4 === 0 && y % 4 === 0 && debugOut.length < 240) {
           const pt = mapToScreenNorm(nx, ny);
           debugOut.push({ x: pt.x, y: pt.y, id: collectDebugId });
         }
       }
     }
 
-    // Connected-component clustering (motion-blur & small-tip friendly)
-    let best: BlobCandidate | null = null;
+    const candidates: BlobCandidate[] = [];
     const queue = this.queue;
-    const minArea = 3;
-    const maxArea = 1300;
+    const minArea = 3; // tiny sharp pen tips work at 256x192
+    const maxArea = 4200;
 
     for (let y = 0; y < H; y++) {
       const rowBase = y * W;
@@ -334,29 +404,28 @@ export class ColorStickTracker {
         const count = tail;
         if (count < minArea || count > maxArea) continue;
 
-        const cx = sumX / count;
-        const cy = sumY / count;
-        if (avoidNorm) {
-          const dist = Math.hypot(cx / W - avoidNorm.x, cy / H - avoidNorm.y);
-          if (dist < 0.06) continue;
-        }
-
         const bw = maxX - minX + 1;
         const bh = maxY - minY + 1;
         const fillRatio = count / Math.max(1, bw * bh);
         const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
-        if (aspect > 8.0 || fillRatio < 0.12) continue;
+        if (aspect > 9.0 || fillRatio < 0.11) continue;
 
-        // Sweet spot favors compact pen/stick tips over giant walls
-        const sizeQuality = count <= 260 ? 1.0 : Math.max(0.35, 1 - (count - 260) / 1100);
+        const sizeQuality = count <= 900 ? 1.0 : Math.max(0.3, 1 - (count - 900) / 3600);
         const score = count * (0.4 + fillRatio) * sizeQuality;
-        if (!best || score > best.score) {
-          best = { cx, cy, count, score };
-        }
+        candidates.push({ cx: sumX / count, cy: sumY / count, count, score });
       }
     }
 
-    return best;
+    candidates.sort((a, b) => b.score - a.score);
+    const picked: BlobCandidate[] = [];
+    for (const c of candidates) {
+      if (picked.length >= maxCount) break;
+      const tooClose = picked.some(
+        (p) => Math.hypot(c.cx / W - p.cx / W, c.cy / H - p.cy / H) < 0.08
+      );
+      if (!tooClose) picked.push(c);
+    }
+    return picked;
   }
 
   detect(
@@ -387,56 +456,17 @@ export class ColorStickTracker {
 
     const vw = video.videoWidth;
     const vh = video.videoHeight;
-    const scale = Math.max(containerW / vw, containerH / vh);
-    const dw = vw * scale;
-    const dh = vh * scale;
-    const dx = (containerW - dw) / 2;
-    const dy = (containerH - dh) / 2;
-
-    const mapToScreenNorm = (nxVideo: number, nyVideo: number) => {
-      const sx = dx + nxVideo * vw * scale;
-      const sy = dy + nyVideo * vh * scale;
-      const nxRaw = sx / containerW;
-      const nx = mirrored ? 1 - nxRaw : nxRaw;
-      const ny = sy / containerH;
-      return { x: Math.max(0, Math.min(1, nx)), y: Math.max(0, Math.min(1, ny)) };
-    };
+    const mapToScreenNorm = (nxV: number, nyV: number) =>
+      mapVideoNormToScreenNorm(nxV, nyV, vw, vh, containerW, containerH, mirrored);
 
     const tolScale = options?.toleranceScale ?? 1.0;
     const excludeHands = options?.excludeHands ?? [];
     const ignoreSkinGlobal = options?.ignoreSkin ?? true;
     const collectDebug = Boolean(options?.collectDebug);
 
-    const s1Skin = isLikelySkin(profiles[0].hsv);
-    const s2Skin = isLikelySkin(profiles[1].hsv);
-
-    const blob0 = this.findBestBlob(
-      data,
-      profiles[0],
-      tolScale,
-      ignoreSkinGlobal && !s1Skin,
-      excludeHands,
-      undefined,
-      collectDebug ? 'S1' : null,
-      debugPixels,
-      mapToScreenNorm
-    );
-    const avoid = blob0 ? { x: blob0.cx / this.w, y: blob0.cy / this.h } : undefined;
-    const blob1 = this.findBestBlob(
-      data,
-      profiles[1],
-      tolScale,
-      ignoreSkinGlobal && !s2Skin,
-      excludeHands,
-      avoid,
-      collectDebug ? 'S2' : null,
-      debugPixels,
-      mapToScreenNorm
-    );
-
-    const findNearestHandAnchor = (nxVideo: number, nyVideo: number) => {
+    const findNearestAnchor = (nxVideo: number, nyVideo: number) => {
       let bestAnchor: { x: number; y: number } | undefined;
-      let bestDist = 0.45;
+      let bestDist = 0.5;
       for (const hz of excludeHands) {
         const d = Math.hypot(nxVideo - hz.cx, nyVideo - hz.cy);
         if (d < bestDist) {
@@ -447,11 +477,69 @@ export class ColorStickTracker {
       return bestAnchor;
     };
 
+    const sameColorProfiles =
+      Math.abs(profiles[0].hsv.v - profiles[1].hsv.v) < 0.16 &&
+      ((profiles[0].hsv.s < 0.22 && profiles[1].hsv.s < 0.22) ||
+        (profiles[0].hsv.s >= 0.22 &&
+          profiles[1].hsv.s >= 0.22 &&
+          hueDistance(profiles[0].hsv.h, profiles[1].hsv.h) < 18));
+
+    let blob0: BlobCandidate | undefined;
+    let blob1: BlobCandidate | undefined;
+
+    if (sameColorProfiles) {
+      const skipSkin = ignoreSkinGlobal && !profiles[0].calibrated && !isLikelySkin(profiles[0].hsv);
+      const top2 = this.findTopBlobs(
+        data,
+        profiles[0],
+        tolScale,
+        skipSkin,
+        excludeHands,
+        collectDebug ? 'S1' : null,
+        debugPixels,
+        mapToScreenNorm,
+        2
+      );
+      blob0 = top2[0];
+      blob1 = top2[1];
+    } else {
+      const skipSkin0 = ignoreSkinGlobal && !profiles[0].calibrated && !isLikelySkin(profiles[0].hsv);
+      const skipSkin1 = ignoreSkinGlobal && !profiles[1].calibrated && !isLikelySkin(profiles[1].hsv);
+      const list0 = this.findTopBlobs(
+        data,
+        profiles[0],
+        tolScale,
+        skipSkin0,
+        excludeHands,
+        collectDebug ? 'S1' : null,
+        debugPixels,
+        mapToScreenNorm,
+        1
+      );
+      blob0 = list0[0];
+      const list1 = this.findTopBlobs(
+        data,
+        profiles[1],
+        tolScale,
+        skipSkin1,
+        excludeHands,
+        collectDebug ? 'S2' : null,
+        debugPixels,
+        mapToScreenNorm,
+        2
+      );
+      blob1 = blob0
+        ? list1.find(
+            (b) => Math.hypot(b.cx / this.w - blob0!.cx / this.w, b.cy / this.h - blob0!.cy / this.h) >= 0.08
+          )
+        : list1[0];
+    }
+
     if (blob0) {
       const nxV = blob0.cx / this.w;
       const nyV = blob0.cy / this.h;
       const pt = mapToScreenNorm(nxV, nyV);
-      const anchor = findNearestHandAnchor(nxV, nyV);
+      const anchor = findNearestAnchor(nxV, nyV);
       tips[0] = {
         id: 'S1',
         found: true,
@@ -460,7 +548,7 @@ export class ColorStickTracker {
         anchorX: anchor?.x,
         anchorY: anchor?.y,
         area: blob0.count,
-        confidence: Math.min(100, Math.round(40 + blob0.score)),
+        confidence: Math.min(100, Math.round(45 + blob0.score * 0.6)),
         hex: profiles[0].hex,
       };
     }
@@ -469,7 +557,7 @@ export class ColorStickTracker {
       const nxV = blob1.cx / this.w;
       const nyV = blob1.cy / this.h;
       const pt = mapToScreenNorm(nxV, nyV);
-      const anchor = findNearestHandAnchor(nxV, nyV);
+      const anchor = findNearestAnchor(nxV, nyV);
       tips[1] = {
         id: 'S2',
         found: true,
@@ -478,11 +566,329 @@ export class ColorStickTracker {
         anchorX: anchor?.x,
         anchorY: anchor?.y,
         area: blob1.count,
-        confidence: Math.min(100, Math.round(40 + blob1.score)),
+        confidence: Math.min(100, Math.round(45 + blob1.score * 0.6)),
         hex: profiles[1].hex,
       };
     }
 
     return { tips, debugPixels };
   }
+}
+
+/**
+ * Zero-calibration Any-Stick Motion Tip Tracker.
+ * Works with ANY 2 sticks, wooden chopsticks, pens, pencils, or drumsticks of ANY color!
+ * Uses running-background subtraction + hand-body suppression to isolate the FAR TIP
+ * of each stick extending out from your hand(s).
+ */
+export class MotionTipTracker {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D | null;
+  private w = 160;
+  private h = 120;
+  private bgLuma: Float32Array;
+  private motionMask: Uint8Array;
+  private visited: Uint8Array;
+  private queue: Int32Array;
+  private initialized = false;
+  private lastPositions: Record<'S1' | 'S2', { x: number; y: number; t: number } | null> = {
+    S1: null,
+    S2: null,
+  };
+
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.w;
+    this.canvas.height = this.h;
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    const total = this.w * this.h;
+    this.bgLuma = new Float32Array(total);
+    this.motionMask = new Uint8Array(total);
+    this.visited = new Uint8Array(total);
+    this.queue = new Int32Array(total);
+  }
+
+  reset(): void {
+    this.initialized = false;
+    this.lastPositions.S1 = null;
+    this.lastPositions.S2 = null;
+  }
+
+  detect(
+    video: HTMLVideoElement,
+    containerW: number,
+    containerH: number,
+    mirrored: boolean,
+    nowMs: number,
+    options?: {
+      sensitivityScale?: number; // 0.55..1.6 (higher = picks up gentler stick movement)
+      hands?: HandAnchorInfo[];
+      ignoreHands?: boolean;
+      collectDebug?: boolean;
+      hexS1?: string;
+      hexS2?: string;
+    }
+  ): { tips: [TrackedStickTip, TrackedStickTip]; debugPixels: StickDebugPixel[] } {
+    const hexS1 = options?.hexS1 ?? '#22c55e';
+    const hexS2 = options?.hexS2 ?? '#3b82f6';
+    const tips: [TrackedStickTip, TrackedStickTip] = [
+      { id: 'S1', found: false, x: 0, y: 0, area: 0, confidence: 0, hex: hexS1 },
+      { id: 'S2', found: false, x: 0, y: 0, area: 0, confidence: 0, hex: hexS2 },
+    ];
+    const debugPixels: StickDebugPixel[] = [];
+
+    if (!this.ctx || video.readyState < 2 || video.videoWidth === 0 || containerW === 0 || containerH === 0) {
+      return { tips, debugPixels };
+    }
+
+    const W = this.w;
+    const H = this.h;
+    this.ctx.drawImage(video, 0, 0, W, H);
+    const data = this.ctx.getImageData(0, 0, W, H).data;
+
+    if (!this.initialized) {
+      for (let i = 0; i < W * H; i++) {
+        const p = i * 4;
+        this.bgLuma[i] = data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114;
+      }
+      this.initialized = true;
+      return { tips, debugPixels };
+    }
+
+    const sens = options?.sensitivityScale ?? 1.0;
+    // Lower threshold when sensitivityScale is higher so gentle stick taps register easily
+    const diffThreshold = Math.max(12, Math.min(44, 24 / Math.sqrt(sens)));
+    const hands = options?.hands ?? [];
+    const ignoreHands = options?.ignoreHands ?? true;
+    const collectDebug = Boolean(options?.collectDebug);
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const mapToScreenNorm = (nxV: number, nyV: number) =>
+      mapVideoNormToScreenNorm(nxV, nyV, vw, vh, containerW, containerH, mirrored);
+
+    const allExclude: HandExcludeZone[] = [];
+    if (ignoreHands) {
+      for (const hInfo of hands) {
+        for (const c of hInfo.excludeCircles) allExclude.push(c);
+      }
+    }
+
+    const mask = this.motionMask;
+    const bg = this.bgLuma;
+    mask.fill(0);
+
+    for (let y = 0; y < H; y++) {
+      const ny = y / H;
+      const rowBase = y * W;
+      for (let x = 0; x < W; x++) {
+        const nx = x / W;
+        const idx = rowBase + x;
+        const p = idx * 4;
+        const luma = data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114;
+        const diff = Math.abs(luma - bg[idx]);
+
+        // Smooth adaptive background update (slow on foreground motion so stick tip stays hot)
+        const alpha = diff > diffThreshold ? 0.04 : 0.18;
+        bg[idx] += (luma - bg[idx]) * alpha;
+
+        if (diff <= diffThreshold) continue;
+
+        let inHand = false;
+        for (let k = 0; k < allExclude.length; k++) {
+          const hz = allExclude[k];
+          if (Math.hypot((nx - hz.cx) * 1.33, ny - hz.cy) <= hz.r) {
+            inHand = true;
+            break;
+          }
+        }
+        if (inHand) continue;
+
+        mask[idx] = 1;
+        if (collectDebug && x % 3 === 0 && y % 3 === 0 && debugOutSafe(debugPixels)) {
+          const pt = mapToScreenNorm(nx, ny);
+          debugPixels.push({ x: pt.x, y: pt.y, id: 'S1' });
+        }
+      }
+    }
+
+    // Connected components to filter camera grain and extract crisp moving stick clusters
+    const visited = this.visited;
+    visited.fill(0);
+    const queue = this.queue;
+    const clusters: Array<{
+      cx: number;
+      cy: number;
+      count: number;
+      pixels: Array<{ x: number; y: number }>;
+    }> = [];
+
+    for (let y = 0; y < H; y++) {
+      const rowBase = y * W;
+      for (let x = 0; x < W; x++) {
+        const start = rowBase + x;
+        if (mask[start] === 0 || visited[start] === 1) continue;
+
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+
+        let sumX = 0;
+        let sumY = 0;
+        const samplePts: Array<{ x: number; y: number }> = [];
+
+        while (head < tail) {
+          const cur = queue[head++];
+          const cy = Math.floor(cur / W);
+          const cx = cur - cy * W;
+          sumX += cx;
+          sumY += cy;
+          if (tail % 3 === 0 && samplePts.length < 30) {
+            samplePts.push({ x: cx / W, y: cy / H });
+          }
+
+          if (cx > 0 && mask[cur - 1] && !visited[cur - 1]) {
+            visited[cur - 1] = 1;
+            queue[tail++] = cur - 1;
+          }
+          if (cx + 1 < W && mask[cur + 1] && !visited[cur + 1]) {
+            visited[cur + 1] = 1;
+            queue[tail++] = cur + 1;
+          }
+          if (cy > 0 && mask[cur - W] && !visited[cur - W]) {
+            visited[cur - W] = 1;
+            queue[tail++] = cur - W;
+          }
+          if (cy + 1 < H && mask[cur + W] && !visited[cur + W]) {
+            visited[cur + W] = 1;
+            queue[tail++] = cur + W;
+          }
+        }
+
+        const count = tail;
+        if (count < 4 || count > 2400) continue;
+        clusters.push({
+          cx: sumX / W / count,
+          cy: sumY / H / count,
+          count,
+          pixels: samplePts,
+        });
+      }
+    }
+
+    const assignTip = (
+      id: 'S1' | 'S2',
+      nxV: number,
+      nyV: number,
+      count: number,
+      anchor?: { x: number; y: number }
+    ) => {
+      const pt = mapToScreenNorm(nxV, nyV);
+      this.lastPositions[id] = { x: pt.x, y: pt.y, t: nowMs };
+      const idx = id === 'S1' ? 0 : 1;
+      tips[idx] = {
+        id,
+        found: true,
+        x: pt.x,
+        y: pt.y,
+        anchorX: anchor?.x,
+        anchorY: anchor?.y,
+        area: count,
+        confidence: Math.min(100, Math.round(40 + count * 0.9)),
+        hex: id === 'S1' ? hexS1 : hexS2,
+      };
+    };
+
+    // Strategy A: Hand-anchored farthest stick tip (never grabs wrist/body!)
+    if (hands.length > 0 && clusters.length > 0) {
+      const usedClusters = new Set<number>();
+      for (let hi = 0; hi < Math.min(2, hands.length); hi++) {
+        const hand = hands[hi];
+        const tipId: 'S1' | 'S2' = hand.label === 'Left' ? 'S1' : 'S2';
+        let bestClusterIdx = -1;
+        let bestTip: { x: number; y: number; score: number; count: number } | null = null;
+
+        for (let ci = 0; ci < clusters.length; ci++) {
+          if (usedClusters.has(ci)) continue;
+          const cl = clusters[ci];
+          const distFromPalm = Math.hypot((cl.cx - hand.palmX) * 1.33, cl.cy - hand.palmY);
+          // Only consider motion outside palm core and within realistic stick length
+          if (distFromPalm < Math.max(0.06, hand.palmRadius * 1.25) || distFromPalm > 0.62) {
+            continue;
+          }
+          // Find the single farthest sample pixel inside this cluster (the actual STICK TIP!)
+          let farX = cl.cx;
+          let farY = cl.cy;
+          let maxDist = distFromPalm;
+          for (const sp of cl.pixels) {
+            const d = Math.hypot((sp.x - hand.palmX) * 1.33, sp.y - hand.palmY);
+            if (d > maxDist && d <= 0.68) {
+              maxDist = d;
+              farX = sp.x;
+              farY = sp.y;
+            }
+          }
+          // Favor compact, clear moving stick tips extending farthest from grip
+          const score = Math.min(cl.count, 160) * (0.65 + maxDist * 1.8);
+          if (!bestTip || score > bestTip.score) {
+            bestTip = { x: farX, y: farY, score, count: cl.count };
+            bestClusterIdx = ci;
+          }
+        }
+
+        if (bestTip && bestClusterIdx >= 0) {
+          usedClusters.add(bestClusterIdx);
+          const anchor = mapToScreenNorm(hand.palmX, hand.palmY);
+          assignTip(tipId, bestTip.x, bestTip.y, bestTip.count, anchor);
+        }
+      }
+    }
+
+    // Strategy B: Fallback to top-2 distinct moving clusters if hands aren't matched (fast blur / solo stick)
+    if (!tips[0].found && !tips[1].found && clusters.length > 0) {
+      clusters.sort((a, b) => Math.min(b.count, 260) - Math.min(a.count, 260));
+      const c0 = clusters[0];
+      assignTip('S1', c0.cx, c0.cy, c0.count);
+      const c1 = clusters.find(
+        (c) => Math.hypot(c.cx - c0.cx, c.cy - c0.cy) >= 0.14 && c.count >= 6
+      );
+      if (c1) {
+        assignTip('S2', c1.cx, c1.cy, c1.count);
+      }
+    } else if (tips[0].found !== tips[1].found && clusters.length >= 2) {
+      // If one tip found via hand, check if there's a second strong distinct moving stick tip
+      const existing = tips[0].found ? tips[0] : tips[1];
+      const missingId: 'S1' | 'S2' = tips[0].found ? 'S2' : 'S1';
+      for (const c of clusters) {
+        const pt = mapToScreenNorm(c.cx, c.cy);
+        if (Math.hypot(pt.x - existing.x, pt.y - existing.y) >= 0.16 && c.count >= 10) {
+          assignTip(missingId, c.cx, c.cy, c.count);
+          break;
+        }
+      }
+    }
+
+    // Keep previous locked spot briefly (150ms) so fast stops on keys/pads feel solid
+    for (const id of ['S1', 'S2'] as const) {
+      const idx = id === 'S1' ? 0 : 1;
+      if (!tips[idx].found) {
+        const prev = this.lastPositions[id];
+        if (prev && nowMs - prev.t < 140) {
+          tips[idx] = {
+            ...tips[idx],
+            found: true,
+            x: prev.x,
+            y: prev.y,
+            confidence: 25,
+          };
+        }
+      }
+    }
+
+    return { tips, debugPixels };
+  }
+}
+
+function debugOutSafe(arr: StickDebugPixel[]): boolean {
+  return arr.length < 220;
 }

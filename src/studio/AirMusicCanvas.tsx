@@ -20,6 +20,12 @@ import type {
   StudioSettings,
 } from '../types/studio';
 import { airAudioSynth, type DrumId, type PianoVoice } from './airAudioSynth';
+import {
+  ColorStickTracker,
+  loadStickProfiles,
+  saveStickProfiles,
+  type StickProfile,
+} from './colorStickTracker';
 import { OneEuroFilter2D } from './oneEuroFilter';
 
 type MusicInstrument = 'piano' | 'drums';
@@ -148,8 +154,12 @@ export function AirMusicCanvas({
   const [metronomeOn, setMetronomeOn] = useState(false);
   const [bpm, setBpm] = useState(110);
   const [groove, setGroove] = useState<'off' | 'lofi' | 'hiphop' | 'house'>('off');
-  const [fingerMode, setFingerMode] = useState<'index' | 'all'>('index');
+  const [fingerMode, setFingerMode] = useState<'index' | 'all' | 'sticks'>('index');
   const [triggerMode, setTriggerMode] = useState<'tap' | 'hover'>('tap');
+  const [stickProfiles, setStickProfiles] = useState<[StickProfile, StickProfile]>(() =>
+    loadStickProfiles()
+  );
+  const [pickingStick, setPickingStick] = useState<'S1' | 'S2' | null>(null);
   const [lastPlayed, setLastPlayed] = useState<string>('Aim 1 finger & Pinch or Tap down to play');
   const recentNotesRef = useRef<Array<{ label: string; t: number }>>([]);
 
@@ -161,6 +171,7 @@ export function AirMusicCanvas({
   const mutedRef = useRef(muted);
   const fingerModeRef = useRef(fingerMode);
   const triggerModeRef = useRef(triggerMode);
+  const stickProfilesRef = useRef(stickProfiles);
   const mirrorRef = useRef(mirrorCamera);
   const settingsRef = useRef(settings);
 
@@ -172,6 +183,7 @@ export function AirMusicCanvas({
   mutedRef.current = muted;
   fingerModeRef.current = fingerMode;
   triggerModeRef.current = triggerMode;
+  stickProfilesRef.current = stickProfiles;
   mirrorRef.current = mirrorCamera;
   settingsRef.current = settings;
 
@@ -183,6 +195,11 @@ export function AirMusicCanvas({
   const handPrevPinchRef = useRef<Map<string, boolean>>(new Map());
   const keyCooldownRef = useRef<Map<string, number>>(new Map());
   const fingerFiltersRef = useRef<Map<string, OneEuroFilter2D>>(new Map());
+  const stickTrackerRef = useRef<ColorStickTracker | null>(null);
+  const stickTrailsRef = useRef<Record<'S1' | 'S2', Array<{ x: number; y: number; t: number }>>>({
+    S1: [],
+    S2: [],
+  });
   const particlesRef = useRef<FloatingNote[]>([]);
   const ripplesRef = useRef<HitRipple[]>([]);
   const beatFlashRef = useRef<number>(0);
@@ -366,18 +383,51 @@ export function AirMusicCanvas({
     [computeDrumRects, computePianoRects]
   );
 
-  // Mouse / touch pointer fallback
+  // Mouse / touch pointer fallback + 1-click stick tip color calibration
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       const rect = e.currentTarget.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
+
+      if (pickingStick && videoRef.current) {
+        if (!stickTrackerRef.current) {
+          stickTrackerRef.current = new ColorStickTracker();
+        }
+        const sampled = stickTrackerRef.current.sampleColorAt(
+          videoRef.current,
+          px / Math.max(1, rect.width),
+          py / Math.max(1, rect.height),
+          rect.width,
+          rect.height,
+          mirrorRef.current
+        );
+        if (sampled) {
+          const idx = pickingStick === 'S1' ? 0 : 1;
+          setStickProfiles((prev) => {
+            const next: [StickProfile, StickProfile] = [prev[0], prev[1]];
+            next[idx] = {
+              ...prev[idx],
+              hex: sampled.hex,
+              hsv: sampled.hsv,
+              minSat: Math.max(0.24, Math.min(0.5, sampled.hsv.s * 0.55)),
+              minVal: Math.max(0.2, Math.min(0.45, sampled.hsv.v * 0.48)),
+            };
+            saveStickProfiles(next);
+            return next;
+          });
+          setLastPlayed(`${pickingStick} color saved (${sampled.hex.toUpperCase()})`);
+        }
+        setPickingStick(null);
+        return;
+      }
+
       const hit = hitTestPoint(px, py, rect.width, rect.height);
       if (hit) {
         triggerHit(hit, px, py, rect.width, rect.height, 0.85);
       }
     },
-    [hitTestPoint, triggerHit]
+    [hitTestPoint, pickingStick, triggerHit, videoRef]
   );
 
   // Keyboard playback shortcuts (A-L white keys, W/E/T/Y/U sharps, 1-8 drums)
@@ -588,10 +638,107 @@ export function AirMusicCanvas({
         }
       }
 
-      // 3. Process up to 10 fingertips simultaneously
+      // 3. Process Stick Tip Mode (2 physical drumsticks / colored pens) OR Hand Fingers
       const hands = settingsRef.current.enableGestures ? rawHandsRef.current : [];
+
+      if (fingerModeRef.current === 'sticks' && video && video.readyState >= 2) {
+        if (!stickTrackerRef.current) {
+          stickTrackerRef.current = new ColorStickTracker();
+        }
+        const detected = stickTrackerRef.current.detect(
+          video,
+          stickProfilesRef.current,
+          w,
+          h,
+          mirrorRef.current
+        );
+
+        for (const tip of detected) {
+          const trail = stickTrailsRef.current[tip.id];
+          if (!tip.found) {
+            fingerPrevTargetRef.current.set(tip.id, null);
+            fingerPrevYRef.current.delete(tip.id);
+            while (trail.length > 0 && now - trail[0].t > 180) trail.shift();
+            continue;
+          }
+
+          let filter = fingerFiltersRef.current.get(tip.id);
+          if (!filter) {
+            filter = new OneEuroFilter2D(1.8, 0.28);
+            fingerFiltersRef.current.set(tip.id, filter);
+          }
+          const sm = filter.filter(tip.x * w, tip.y * h, now);
+          trail.push({ x: sm.x, y: sm.y, t: now });
+          while (trail.length > 0 && now - trail[0].t > 180) trail.shift();
+
+          const target = hitTestPoint(sm.x, sm.y, w, h);
+          const prevTarget = fingerPrevTargetRef.current.get(tip.id) ?? null;
+          const prevPos = fingerPrevYRef.current.get(tip.id);
+          const vy =
+            prevPos && now - prevPos.t > 8
+              ? ((sm.y - prevPos.y) / (now - prevPos.t)) * 1000
+              : 0;
+          fingerPrevYRef.current.set(tip.id, { y: sm.y, t: now });
+
+          const lastHit = fingerCooldownRef.current.get(tip.id) ?? 0;
+          const lastKey = target ? (keyCooldownRef.current.get(target) ?? 0) : 0;
+
+          if (target) {
+            const shouldFire =
+              triggerModeRef.current === 'tap'
+                ? vy > 260 && now - lastHit > 165 && now - lastKey > 130
+                : target !== prevTarget && now - lastHit > 160 && now - lastKey > 130;
+            if (shouldFire) {
+              triggerHit(target, sm.x, sm.y, w, h, Math.min(1, Math.max(0.68, vy / 620)));
+              fingerCooldownRef.current.set(tip.id, now);
+              keyCooldownRef.current.set(target, now);
+            }
+          }
+          fingerPrevTargetRef.current.set(tip.id, target);
+
+          // Render glowing stick motion trail
+          if (trail.length >= 2) {
+            ctx.save();
+            ctx.lineCap = 'round';
+            for (let i = 1; i < trail.length; i++) {
+              const ratio = i / trail.length;
+              ctx.beginPath();
+              ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+              ctx.lineTo(trail[i].x, trail[i].y);
+              ctx.strokeStyle = tip.hex;
+              ctx.globalAlpha = ratio * 0.85;
+              ctx.lineWidth = ratio * 12;
+              ctx.shadowColor = tip.hex;
+              ctx.shadowBlur = 14;
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          // Tracked stick tip orb
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sm.x, sm.y, target ? 13 : 10, 0, Math.PI * 2);
+          ctx.fillStyle = tip.hex;
+          ctx.shadowColor = tip.hex;
+          ctx.shadowBlur = target ? 22 : 12;
+          ctx.fill();
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '800 9px ui-monospace, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tip.id, sm.x, sm.y + 0.5);
+          ctx.restore();
+        }
+      }
+
       const seenFingerKeys = new Set<string>();
 
+      if (fingerModeRef.current !== 'sticks')
       for (let hi = 0; hi < hands.length; hi++) {
         const hand = hands[hi];
         const lms = hand.landmarks;
@@ -816,12 +963,40 @@ export function AirMusicCanvas({
         className="h-full w-full touch-none cursor-pointer"
       />
 
-      {/* Top status badge */}
+      {/* Top status badge & Stick Calibration chips */}
       <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2">
-        <div className="inline-flex items-center gap-2 rounded-xl bg-slate-950/75 px-3 py-1.5 text-xs font-semibold text-white border border-white/15 backdrop-blur-xs">
+        <div className="inline-flex items-center gap-2 rounded-xl bg-slate-950/80 px-3 py-1.5 text-xs font-semibold text-white border border-white/15 backdrop-blur-xs">
           <Music className="h-3.5 w-3.5 text-sky-400" />
-          <span>{lastPlayed}</span>
+          <span>{pickingStick ? `Click directly on ${pickingStick} tip color on camera` : lastPlayed}</span>
         </div>
+
+        {fingerMode === 'sticks' && (
+          <div className="pointer-events-auto inline-flex items-center gap-1.5">
+            {stickProfiles.map((sp) => {
+              const activePick = pickingStick === sp.id;
+              return (
+                <button
+                  key={sp.id}
+                  type="button"
+                  onClick={() => setPickingStick(activePick ? null : sp.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                    activePick
+                      ? 'border-amber-300 bg-amber-500 text-slate-950'
+                      : 'border-white/20 bg-slate-950/80 text-white hover:bg-white/15'
+                  }`}
+                  title={`Click to pick ${sp.label} tip color from camera`}
+                >
+                  <span
+                    className="h-3 w-3 rounded-full border border-white/80 shrink-0"
+                    style={{ backgroundColor: sp.hex }}
+                  />
+                  {activePick ? `Picking ${sp.id}...` : `Pick ${sp.id}`}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {!cameraActive && (
           <button
             type="button"
@@ -895,11 +1070,14 @@ export function AirMusicCanvas({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Anti-spam Finger Mode: 1 Finger vs All 10 */}
-          <div className="inline-flex rounded-lg bg-white/10 p-0.5" title="Prevent accidental multi-touches">
+          {/* Tracking Mode: 1 Finger vs All 10 vs 2 Physical Sticks */}
+          <div className="inline-flex rounded-lg bg-white/10 p-0.5" title="Choose finger or physical stick tracking">
             <button
               type="button"
-              onClick={() => setFingerMode('index')}
+              onClick={() => {
+                setFingerMode('index');
+                setPickingStick(null);
+              }}
               className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
                 fingerMode === 'index' ? 'bg-emerald-600 text-white' : 'text-slate-300'
               }`}
@@ -908,12 +1086,27 @@ export function AirMusicCanvas({
             </button>
             <button
               type="button"
-              onClick={() => setFingerMode('all')}
+              onClick={() => {
+                setFingerMode('all');
+                setPickingStick(null);
+              }}
               className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
                 fingerMode === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-300'
               }`}
             >
               All 10
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFingerMode('sticks');
+                setLastPlayed('Hold 2 colored-tip pens/sticks & click Pick S1 / S2');
+              }}
+              className={`rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer ${
+                fingerMode === 'sticks' ? 'bg-fuchsia-600 text-white' : 'text-slate-300'
+              }`}
+            >
+              Sticks
             </button>
           </div>
 

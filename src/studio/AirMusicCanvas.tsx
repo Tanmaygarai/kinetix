@@ -148,6 +148,7 @@ export function AirMusicCanvas({
 }: AirMusicCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const controlsBarRef = useRef<HTMLDivElement | null>(null);
 
   const [instrument, setInstrument] = useState<MusicInstrument>('piano');
   const [voice, setVoice] = useState<PianoVoice>('piano');
@@ -258,64 +259,85 @@ export function AirMusicCanvas({
     return () => window.clearInterval(id);
   }, [bpm, groove, metronomeOn]);
 
-  const computePianoRects = useCallback((w: number, h: number) => {
-    const padX = Math.max(12, Math.min(40, w * 0.03));
-    const boardW = w - padX * 2;
-    const boardH = Math.min(Math.max(175, h * 0.42), 300);
-    const topY = h - boardH - Math.max(66, Math.min(82, h * 0.11));
-    const whiteW = boardW / 14;
-    const blackW = whiteW * 0.6;
-    const blackH = boardH * 0.58;
+  const getBottomReserve = useCallback((h: number) => {
+    const barH = controlsBarRef.current?.offsetHeight ?? 0;
+    if (barH > 0) return barH + 18;
+    return Math.max(76, Math.min(110, h * 0.14));
+  }, []);
 
-    return {
-      padX,
-      topY,
-      boardW,
-      boardH,
-      keys: PIANO_KEYS.map((k) => {
-        if (!k.isBlack) {
+  const computePianoRects = useCallback(
+    (w: number, h: number) => {
+      const isCompact = w < 540;
+      const whiteCount = isCompact ? 7 : 14;
+      const padX = Math.max(10, Math.min(40, w * 0.03));
+      const boardW = w - padX * 2;
+      const bottomReserve = getBottomReserve(h);
+      const maxAvailH = Math.max(120, h - bottomReserve - 84);
+      const boardH = Math.min(maxAvailH, Math.max(165, h * 0.36), 290);
+      const topY = h - boardH - bottomReserve;
+      const whiteW = boardW / whiteCount;
+      const blackW = whiteW * 0.6;
+      const blackH = boardH * 0.58;
+
+      const visibleKeys = PIANO_KEYS.filter((k) => k.whiteIndex < whiteCount);
+      return {
+        padX,
+        topY,
+        boardW,
+        boardH,
+        keys: visibleKeys.map((k) => {
+          if (!k.isBlack) {
+            return {
+              ...k,
+              x: padX + k.whiteIndex * whiteW,
+              y: topY,
+              w: whiteW - 2,
+              h: boardH,
+            };
+          }
           return {
             ...k,
-            x: padX + k.whiteIndex * whiteW,
+            x: padX + (k.whiteIndex + 1) * whiteW - blackW / 2 - 1,
             y: topY,
-            w: whiteW - 2,
-            h: boardH,
+            w: blackW,
+            h: blackH,
           };
-        }
-        return {
-          ...k,
-          x: padX + (k.whiteIndex + 1) * whiteW - blackW / 2 - 1,
-          y: topY,
-          w: blackW,
-          h: blackH,
-        };
-      }),
-    };
-  }, []);
-
-  const computeDrumRects = useCallback((w: number, h: number) => {
-    const padX = Math.max(16, Math.min(60, w * 0.05));
-    const areaW = w - padX * 2;
-    const areaH = Math.min(Math.max(240, h * 0.58), 420);
-    const topY = h - areaH - Math.max(68, Math.min(84, h * 0.11));
-    const cols = 4;
-    const rows = 2;
-    const gap = Math.max(10, Math.min(18, areaW * 0.018));
-    const cellW = (areaW - gap * (cols - 1)) / cols;
-    const cellH = (areaH - gap * (rows - 1)) / rows;
-
-    return DRUM_PADS.map((pad, idx) => {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      return {
-        ...pad,
-        x: padX + col * (cellW + gap),
-        y: topY + row * (cellH + gap),
-        w: cellW,
-        h: cellH,
+        }),
       };
-    });
-  }, []);
+    },
+    [getBottomReserve]
+  );
+
+  const computeDrumRects = useCallback(
+    (w: number, h: number) => {
+      const padX = Math.max(12, Math.min(60, w * 0.045));
+      const areaW = w - padX * 2;
+      const bottomReserve = getBottomReserve(h);
+      const maxAvailH = Math.max(170, h - bottomReserve - 88);
+      const isCompact = w < 540;
+      const cols = isCompact ? 2 : 4;
+      const rows = isCompact ? 4 : 2;
+      const desiredH = isCompact ? Math.min(maxAvailH, h * 0.56) : Math.min(maxAvailH, Math.max(220, h * 0.52), 400);
+      const areaH = Math.max(160, desiredH);
+      const topY = h - areaH - bottomReserve;
+      const gap = Math.max(8, Math.min(18, areaW * 0.02));
+      const cellW = (areaW - gap * (cols - 1)) / cols;
+      const cellH = (areaH - gap * (rows - 1)) / rows;
+
+      return DRUM_PADS.map((pad, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        return {
+          ...pad,
+          x: padX + col * (cellW + gap),
+          y: topY + row * (cellH + gap),
+          w: cellW,
+          h: cellH,
+        };
+      });
+    },
+    [getBottomReserve]
+  );
 
   const triggerHit = useCallback(
     (id: string, x: number, y: number, w: number, h: number, velocity = 0.8) => {
@@ -931,6 +953,31 @@ export function AirMusicCanvas({
         }
       }
 
+      // Helper to project raw MediaPipe video landmarks exactly onto the object-cover canvas (fixes mobile portrait offset)
+      const hasCoverVideo = Boolean(
+        bg === 'ar' && video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0
+      );
+      const projectLm = (nx: number, ny: number) => {
+        if (hasCoverVideo && video) {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const scale = Math.max(w / vw, h / vh);
+          const dw = vw * scale;
+          const dh = vh * scale;
+          const dx = (w - dw) / 2;
+          const dy = (h - dh) / 2;
+          const sxRaw = dx + nx * dw;
+          return {
+            x: mirrorRef.current ? w - sxRaw : sxRaw,
+            y: dy + ny * dh,
+          };
+        }
+        return {
+          x: (mirrorRef.current ? 1 - nx : nx) * w,
+          y: ny * h,
+        };
+      };
+
       if (fingerModeRef.current !== 'sticks')
       for (let hi = 0; hi < hands.length; hi++) {
         const hand = hands[hi];
@@ -944,14 +991,10 @@ export function AirMusicCanvas({
           ctx.lineWidth = 1.6;
           ctx.beginPath();
           for (const [a, b] of HAND_CONNECTIONS) {
-            const pA = lms[a];
-            const pB = lms[b];
-            const ax = (mirrorRef.current ? 1 - pA.x : pA.x) * w;
-            const ay = pA.y * h;
-            const bx = (mirrorRef.current ? 1 - pB.x : pB.x) * w;
-            const by = pB.y * h;
-            ctx.moveTo(ax, ay);
-            ctx.lineTo(bx, by);
+            const pA = projectLm(lms[a].x, lms[a].y);
+            const pB = projectLm(lms[b].x, lms[b].y);
+            ctx.moveTo(pA.x, pA.y);
+            ctx.lineTo(pB.x, pB.y);
           }
           ctx.stroke();
           ctx.restore();
@@ -969,8 +1012,9 @@ export function AirMusicCanvas({
         for (const tipIdx of FINGERTIP_INDICES) {
           const isActiveTip = activeIndices.includes(tipIdx);
           const lm = lms[tipIdx];
-          const rawX = (mirrorRef.current ? 1 - lm.x : lm.x) * w;
-          const rawY = lm.y * h;
+          const proj = projectLm(lm.x, lm.y);
+          const rawX = proj.x;
+          const rawY = proj.y;
           const fKey = `${hand.label}-${tipIdx}`;
           seenFingerKeys.add(fKey);
 
@@ -1373,7 +1417,10 @@ export function AirMusicCanvas({
       </div>
 
       {/* Bottom control strip */}
-      <div className="absolute bottom-2.5 inset-x-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/15 bg-slate-950/85 px-3 py-2 text-xs text-white backdrop-blur-sm">
+      <div
+        ref={controlsBarRef}
+        className="absolute bottom-2 inset-x-2 flex flex-wrap items-center justify-between gap-1.5 rounded-2xl border border-white/15 bg-slate-950/90 px-2.5 py-2 text-xs text-white backdrop-blur-sm sm:bottom-2.5 sm:inset-x-2.5 sm:gap-2 sm:px-3"
+      >
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Instrument switch */}
           <div className="inline-flex rounded-lg bg-white/10 p-0.5">

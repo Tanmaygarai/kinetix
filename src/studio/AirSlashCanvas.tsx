@@ -365,8 +365,20 @@ export function AirSlashCanvas({
         const trail = bladeTrailsRef.current[side];
         if (hand && hand.landmarks[8]) {
           const lm = hand.landmarks[8];
-          const rx = (mirrorRef.current ? 1 - lm.x : lm.x) * w;
-          const ry = lm.y * h;
+          let rx = (mirrorRef.current ? 1 - lm.x : lm.x) * w;
+          let ry = lm.y * h;
+          if (arBgRef.current && video && video.readyState >= 2 && video.videoWidth > 0) {
+            const vw = video.videoWidth;
+            const vh = video.videoHeight;
+            const scale = Math.max(w / vw, h / vh);
+            const dw = vw * scale;
+            const dh = vh * scale;
+            const dx = (w - dw) / 2;
+            const dy = (h - dh) / 2;
+            const sxRaw = dx + lm.x * dw;
+            rx = mirrorRef.current ? w - sxRaw : sxRaw;
+            ry = dy + lm.y * dh;
+          }
           const sm = filtersRef.current[side].filter(rx, ry, now);
           trail.push({ x: sm.x, y: sm.y, t: now });
         }

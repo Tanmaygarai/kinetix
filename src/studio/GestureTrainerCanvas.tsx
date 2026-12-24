@@ -268,7 +268,25 @@ export function GestureTrainerCanvas({
       const hands = settingsRef.current.enableGestures ? rawHandsRef.current : [];
       const primaryHand = hands[0];
 
-      // Draw skeletons
+      // Draw skeletons aligned with exact object-cover webcam crop
+      const hasCoverVideo = Boolean(
+        video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0
+      );
+      const projectLm = (nx: number, ny: number) => {
+        if (hasCoverVideo && video) {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const scale = Math.max(w / vw, h / vh);
+          const dw = vw * scale;
+          const dh = vh * scale;
+          const dx = (w - dw) / 2;
+          const dy = (h - dh) / 2;
+          const sxRaw = dx + nx * dw;
+          return { x: mirrorRef.current ? w - sxRaw : sxRaw, y: dy + ny * dh };
+        }
+        return { x: (mirrorRef.current ? 1 - nx : nx) * w, y: ny * h };
+      };
+
       for (const hand of hands) {
         const lms = hand.landmarks;
         if (!lms || lms.length < 21) continue;
@@ -277,18 +295,17 @@ export function GestureTrainerCanvas({
         ctx.lineWidth = 2;
         ctx.beginPath();
         for (const [a, b] of HAND_CONNECTIONS) {
-          const pA = lms[a];
-          const pB = lms[b];
-          ctx.moveTo((mirrorRef.current ? 1 - pA.x : pA.x) * w, pA.y * h);
-          ctx.lineTo((mirrorRef.current ? 1 - pB.x : pB.x) * w, pB.y * h);
+          const pA = projectLm(lms[a].x, lms[a].y);
+          const pB = projectLm(lms[b].x, lms[b].y);
+          ctx.moveTo(pA.x, pA.y);
+          ctx.lineTo(pB.x, pB.y);
         }
         ctx.stroke();
 
         for (let i = 0; i < lms.length; i++) {
-          const x = (mirrorRef.current ? 1 - lms[i].x : lms[i].x) * w;
-          const y = lms[i].y * h;
+          const pt = projectLm(lms[i].x, lms[i].y);
           ctx.beginPath();
-          ctx.arc(x, y, [4, 8, 12, 16, 20].includes(i) ? 5.5 : 3.5, 0, Math.PI * 2);
+          ctx.arc(pt.x, pt.y, [4, 8, 12, 16, 20].includes(i) ? 5.5 : 3.5, 0, Math.PI * 2);
           ctx.fillStyle = [4, 8, 12, 16, 20].includes(i) ? '#38bdf8' : '#f43f5e';
           ctx.fill();
         }
